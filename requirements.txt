@@ -7,6 +7,8 @@ pandas
 # Deep Learning & Vision/Text Transformers
 torch
 transformers
+mediapipe
+pillow
 
 # Web Application & Real-time WebRTC
 streamlit
@@ -16,7 +18,10 @@ av
 plotly
 
 # Generative AI & Parsing
-google-generativeai
+google-genai
 python-dotenv
 beautifulsoup4
 requests
+
+# Testing
+pytest

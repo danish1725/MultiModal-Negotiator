@@ -18,6 +18,7 @@ __pycache__/
 *.pth
 *.bin
 *.onnx
+*.task
 
 # System and editor files
 .DS_Store

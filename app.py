@@ -1,705 +1,1147 @@
 """
 app.py
 ------
-ADAPT Dashboard — Pure Pretrained API Version
-Vision: trpakov/vit-face-expression (HuggingFace)
-Text: j-hartmann/emotion-english-distilroberta-base (HuggingFace)
-NLG Engine: Gemini 2.5 Flash
+ADAPT Assistant & Post-Session Coaching Dashboard (Stage 4)
+Thin Streamlit UI wired to `core/` (strategy, fusion, NLG, profiles, scraper)
+and `perception/` (MediaPipe FaceLandmarker + CLAHE + ViT crop pipeline).
 """
 
-import os, re, collections, threading, queue, warnings
+import logging
+import os
+import threading
+import warnings
+from typing import Optional
+
+import av
+import cv2
 import numpy as np
-import cv2, av, requests
-import streamlit as st
-import time
 import plotly.graph_objects as go
-from bs4 import BeautifulSoup
-from transformers import pipeline as hf_pipeline
-from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
-import google.generativeai as genai
-from stable_baselines3 import PPO
+from plotly.subplots import make_subplots
+import streamlit as st
 from dotenv import load_dotenv
+from stable_baselines3 import PPO
+from streamlit_webrtc import RTCConfiguration, webrtc_streamer
+from transformers import pipeline as hf_pipeline
+
+from core import (
+    ACTION_NAMES,
+    DEFAULT_PROFILE_ID,
+    EMOTION_COLORS,
+    EMOTION_NAMES,
+    IDX_ANG,
+    IDX_DIS,
+    IDX_FEA,
+    IDX_HAP,
+    IDX_NEU,
+    IDX_SUR,
+    RLNegotiationAgent,
+    WA_NEGATIVE_N,
+    WA_NONSENSE_N,
+    WA_PATIENCE_START,
+    WA_STALL_N,
+    _NEUTRAL_VEC,
+    classify_intent,
+    compute_incongruence_score,
+    compute_session_scorecard,
+    extract_price,
+    fuse_affect,
+    get_profile,
+    load_profiles,
+    scrape_product_url,
+)
+from perception import (
+    VisionPerceptionPipeline,
+    VisionTelemetry,
+    _safe_vec,
+    load_vit_emotion_pipeline,
+)
 
 warnings.filterwarnings("ignore")
-load_dotenv() # Loads the .env file locally
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+RTC_CONFIGURATION = RTCConfiguration(
+    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+)
+
 
 # ==============================================================================
-# CONFIGURATION & CONSTANTS
-# ==============================================================================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-
-NUM_EMOTIONS   = 7
-EMOTION_NAMES  = ["Angry", "Disgust", "Fear", "Happy", "Neutral", "Sad", "Surprise"]
-EMOTION_COLORS = ["#d4574a", "#8e44ad", "#9b59b6", "#f0c040", "#95a5a6", "#5bc0de", "#e67e22"]
-EMOTION_EPS    = 0.004
-_NEUTRAL_VEC   = [EMOTION_EPS]*4 + [1.0 - 6*EMOTION_EPS] + [EMOTION_EPS]*2
-
-IDX_ANG, IDX_DIS, IDX_FEA = 0, 1, 2
-IDX_HAP, IDX_NEU, IDX_SAD, IDX_SUR = 3, 4, 5, 6
-
-ACTION_NAMES = {0:"stay_firm", 1:"small_concession", 2:"medium_concession",
-                3:"counter_offer", 4:"accept_deal", 5:"call_bluff", 6:"walk_away"}
-
-WA_INSULT_RATIO, WA_REPEAT_N, WA_NONSENSE_N = 0.30, 3, 4
-WA_PATIENCE_START, WA_NEGATIVE_N, WA_STALL_N = 12, 3, 5
-ANALYSIS_W, ANALYSIS_H, SKIP_FRAMES = 320, 240, 5
-
-# ==============================================================================
-# PRETRAINED MODEL LOADING (Pure HuggingFace)
+# CACHED MODELS & THREAD-SAFE VISION BRIDGE
 # ==============================================================================
 @st.cache_resource
 def load_models():
-    print("[ADAPT] Loading Pretrained Vision Model...")
+    logger.info("[ADAPT] Loading Pretrained Vision Model...")
+    vision_pipe = load_vit_emotion_pipeline()
+
+    logger.info("[ADAPT] Loading Pretrained Text Model...")
+    text_model_id = "j-hartmann/emotion-english-distilroberta-base"
     try:
-        vision_pipe = hf_pipeline("image-classification", model="trpakov/vit-face-expression", top_k=7, device=-1, local_files_only=True)
-    except Exception:
-        vision_pipe = hf_pipeline("image-classification", model="trpakov/vit-face-expression", top_k=7, device=-1)
-    
-    print("[ADAPT] Loading Pretrained Text Model...")
-    try:
-        text_pipe = hf_pipeline("text-classification", model="j-hartmann/emotion-english-distilroberta-base", top_k=7, device=-1, local_files_only=True)
-    except Exception:
-        text_pipe = hf_pipeline("text-classification", model="j-hartmann/emotion-english-distilroberta-base", top_k=7, device=-1)
-    
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        t_model = AutoModelForSequenceClassification.from_pretrained(
+            text_model_id, local_files_only=True
+        )
+        t_tok = AutoTokenizer.from_pretrained(text_model_id, local_files_only=True)
+        text_pipe = hf_pipeline(
+            "text-classification",
+            model=t_model,
+            tokenizer=t_tok,
+            top_k=7,
+            device=-1,
+        )
+    except Exception as exc:
+        logger.info("Local text cache miss (%s); loading from hub...", exc)
+        text_pipe = hf_pipeline(
+            "text-classification",
+            model=text_model_id,
+            top_k=7,
+            device=-1,
+        )
+
     return vision_pipe, text_pipe
+
 
 @st.cache_resource
 def load_rl_model():
-    # Looks for a local RL strategy file. If missing, automatically uses rule-based fallback.
     if os.path.exists("phase2_brain.zip"):
         return PPO.load("phase2_brain.zip")
     return None
 
-# ==============================================================================
-# INFERENCE HELPERS
-# ==============================================================================
-def _safe_vec(v) -> np.ndarray:
-    arr = np.nan_to_num(np.array(v, dtype="float32"), nan=EMOTION_EPS)
-    arr = np.maximum(arr, EMOTION_EPS)
-    s = arr.sum()
-    return arr / s if s > 0 else np.array(_NEUTRAL_VEC, dtype="float32")
 
-def face_emotion_from_frame(bgr: np.ndarray, vision_pipe) -> np.ndarray:
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    results = vision_pipe(rgb)
-    vec = np.full(7, EMOTION_EPS, dtype="float32")
-    mapping = {"anger":0, "angry":0, "disgust":1, "fear":2, "joy":3, "happy":3, "neutral":4, "sadness":5, "sad":5, "surprise":6}
-    for r in results:
-        label = r["label"].lower()
-        if label in mapping: vec[mapping[label]] = float(r["score"])
-    return _safe_vec(vec)
+@st.cache_resource
+def get_shared_vision_pipeline() -> VisionPerceptionPipeline:
+    vm_pipe, _ = load_models()
+    return VisionPerceptionPipeline(vision_pipe=vm_pipe)
 
-def text_emotion_from_message(text: str, text_pipe) -> np.ndarray:
-    if not text: return _safe_vec(_NEUTRAL_VEC)
-    results = text_pipe(text[:512])[0]
-    vec = np.full(7, EMOTION_EPS, dtype="float32")
-    mapping = {"anger":0, "disgust":1, "fear":2, "joy":3, "neutral":4, "sadness":5, "surprise":6}
-    for r in results:
-        label = r["label"].lower()
-        if label in mapping: vec[mapping[label]] = float(r["score"])
-    return _safe_vec(vec)
 
-def compute_bluff_score(face_vec: np.ndarray, text_vec: np.ndarray) -> float:
-    # Bluff detection mathematically isolated: A calm face but a highly angry/disgusted text
-    face_calm = float(face_vec[IDX_HAP] + face_vec[IDX_NEU])
-    text_hostile = float(text_vec[IDX_ANG] + text_vec[IDX_DIS])
-    score = max(0.0, (text_hostile * 1.4) - float(face_vec[IDX_ANG]) + (face_calm * 0.4))
-    return float(np.clip(score, 0.0, 1.0))
+class VisionBridge:
+    """
+    Thread-safe bridge between `streamlit-webrtc`'s background `video_frame_callback`
+    thread and Streamlit's `@st.fragment(run_every=1.0)` UI loop.
+    Never accesses `st.session_state` from the WebRTC worker thread.
+    """
 
-# ==============================================================================
-# WEBRTC CAMERA 
-# ==============================================================================
-RTC_CONFIGURATION = RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]})
+    def __init__(self, pipeline: VisionPerceptionPipeline):
+        self._pipeline = pipeline
+        self._lock = threading.Lock()
+        self._privacy_mode = False
+        self._telemetry = VisionTelemetry()
 
-class EmotionAnalyzer(VideoProcessorBase):
-    def __init__(self):
-        super().__init__()
-        self.lock = threading.Lock()
-        self.latest_emotions = _safe_vec(_NEUTRAL_VEC)
-        self.dominant_emotion = "Neutral"
-        self.raw_frame = None
-        self._frame_q = queue.Queue(maxsize=1)
-        self._frame_count = 0
-        self._stop = threading.Event()
-        self._vm, _ = load_models()
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
+    def set_privacy_mode(self, enabled: bool) -> None:
+        with self._lock:
+            self._privacy_mode = bool(enabled)
+            if self._privacy_mode:
+                self._telemetry = VisionTelemetry()
 
-    def _worker(self):
-        while not self._stop.is_set():
-            try: 
-                bgr = self._frame_q.get(timeout=0.5)
-            except queue.Empty: 
-                continue
-            try:
-                vec = face_emotion_from_frame(bgr, self._vm)
-                dom = EMOTION_NAMES[int(np.argmax(vec))]
-                with self.lock:
-                    self.latest_emotions = vec
-                    self.dominant_emotion = dom
-                    self.raw_frame = bgr.copy()
-            except Exception: 
-                pass
-            
-            # Throttle ViT to ~3-4 inferences/sec to free CPU for real-time video
-            time.sleep(0.25)
-
-    def recv(self, frame):
+    def process_video_frame(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
-        
-        # 1. Flip horizontally (1 = mirror mode for natural webcam preview)
         img = cv2.flip(img, 1)
 
-        self._frame_count += 1
-        if self._frame_count % SKIP_FRAMES == 0:
-            small = cv2.resize(img, (ANALYSIS_W, ANALYSIS_H), interpolation=cv2.INTER_AREA)
-            # Ensure the queue always holds the freshest frame, dropping older ones
-            if not self._frame_q.empty():
-                try: 
-                    self._frame_q.get_nowait()
-                except queue.Empty: 
-                    pass
-            try: 
-                self._frame_q.put_nowait(small)
-            except queue.Full: 
-                pass
+        with self._lock:
+            priv = self._privacy_mode
 
-        with self.lock: 
-            dom = self.dominant_emotion
+        if priv:
+            h, w = img.shape[:2]
+            dark = np.zeros_like(img)
+            cv2.putText(
+                dark,
+                "PRIVACY MODE (TEXT-ONLY)",
+                (max(12, w // 8), h // 2),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (92, 160, 201),
+                2,
+                cv2.LINE_AA,
+            )
+            return av.VideoFrame.from_ndarray(dark, format="bgr24")
 
-        c_map = {
-            "Happy": (0,200,0), "Angry": (0,0,220), "Disgust": (128,0,128),
-            "Fear": (0,128,220), "Sad": (200,100,0), "Surprise": (0,180,220), 
-            "Neutral": (180,180,180)
-        }
-        cv2.putText(img, f"LIVE: {dom.upper()}", (18, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.9, c_map.get(dom, (255,255,255)), 2)
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
+        annotated, tel = self._pipeline.process_frame(
+            img, draw_overlay=True, sync_vit=False
+        )
+        with self._lock:
+            self._telemetry = tel
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
-    def stop(self): 
-        self._stop.set()
+    def snapshot(self) -> VisionTelemetry:
+        with self._lock:
+            if self._privacy_mode:
+                return VisionTelemetry()
+            return self._telemetry
+
+
+def make_video_frame_callback(bridge: VisionBridge):
+    """Creates a closure bound to `bridge` for `webrtc_streamer(video_frame_callback=...)`."""
+
+    def _callback(frame: av.VideoFrame) -> av.VideoFrame:
+        return bridge.process_video_frame(frame)
+
+    return _callback
+
 
 # ==============================================================================
-# INTENT & NLG ENGINE (Gemini 2.5)
-# =============================================================================
-def classify_intent(text: str) -> str:
-    if not GEMINI_API_KEY:
-        return "general"
-    try:
-        r = genai.GenerativeModel("gemini-2.5-flash").generate_content(
-            f'Classify into exactly one of [greeting,question,price_offer,accept,reject,general]. Message: "{text}". Reply with ONLY the intent word.'
-        )
-        intent = r.text.strip().lower()
-        return intent if intent in ["greeting", "question", "price_offer", "accept", "reject", "general"] else "general"
-    except Exception:
-        return "general"
-
-def extract_price(text: str):
+# MULTIMODAL TEXT & BLUFF HELPERS
+# ==============================================================================
+def text_emotion_from_message(text: str, text_pipe) -> np.ndarray:
     if not text:
-        return None
-    patterns = [
-        r"\$\s*([\d,]+(?:\.\d+)?)",
-        r"([\d,]+(?:\.\d+)?)\s*\$",
-        r"([\d,]+(?:\.\d+)?)\s*(?:dollars?|bucks?)",
-        r"(?:offer|pay|take|give|do|about|for|at)\s+(?:only\s+)?\$?\s*([\d,]+(?:\.\d+)?)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, re.IGNORECASE)
-        if m:
-            raw = m.group(1).replace(",", "").strip()
-            try:
-                val = float(raw)
-                if val > 0:
-                    return val
-            except ValueError:
-                continue
-    return None
+        return _safe_vec(_NEUTRAL_VEC)
+    results = text_pipe(text[:512])[0]
+    vec = np.full(7, 0.004, dtype="float32")
+    mapping = {
+        "anger": 0,
+        "disgust": 1,
+        "fear": 2,
+        "joy": 3,
+        "neutral": 4,
+        "sadness": 5,
+        "surprise": 6,
+    }
+    for r in results:
+        label = r["label"].lower()
+        if label in mapping:
+            vec[mapping[label]] = float(r["score"])
+    return _safe_vec(vec)
 
-class NLPEngine:
-    def __init__(self):
-        self._gemini = genai.GenerativeModel("gemini-2.5-flash") if GEMINI_API_KEY else None
 
-    def generate(self, action: int, face_vec: np.ndarray, fused_vec: np.ndarray, sp: float, ctx: dict) -> str:
-        name = ACTION_NAMES.get(action, "stay_firm")
-        product = ctx.get("product_name", "the item")
-        lp = ctx.get("listing_price", sp)
-        offered = ctx.get("buyer_offered")
-        intent = ctx.get("intent", "general")
-        feats = ctx.get("key_features", [])
-        desc = ctx.get("description", "")
-        
-        face_dom = EMOTION_NAMES[int(np.argmax(face_vec))]
-        fused_dom = EMOTION_NAMES[int(np.argmax(fused_vec))]
-        feat_s = f"Features: {', '.join(feats[:3])}." if feats else desc[:80] if desc else ""
-        off_s = f"${offered:.0f}" if offered else "none"
+def compute_bluff_score(
+    face_vec: np.ndarray, text_vec: np.ndarray, vision_confidence: float = 1.0
+) -> float:
+    return compute_incongruence_score(
+        face_vec, text_vec, vision_confidence=vision_confidence
+    )
 
-        if self._gemini:
-            try:
-                prompt = (
-                    f'You are a professional seller negotiating "{product}" (listed at ${lp:.0f}). '
-                    f'Buyer intent: {intent}. Buyer offer: {off_s}. '
-                    f'Buyer facial expression: {face_dom}, overall psychological mood: {fused_dom}. '
-                    f'Your chosen negotiation strategy: {name}. '
-                    f'Your current target price: ${sp:.0f}. {feat_s} '
-                    f'Respond in 1-2 conversational sentences directly to the buyer. Do not include markdown or quotes.'
-                )
-                res = self._gemini.generate_content(prompt)
-                if res and res.text:
-                    return res.text.strip().replace('"', '')
-            except Exception as e:
-                print(f"[NLPEngine] Gemini NLG fallback: {e}")
-                
-        if action == 4:
-            return f"Deal! I accept your offer of ${sp:.0f}. It's a pleasure doing business with you!"
-        elif action == 6:
-            return "I don't think we can find a mutually agreeable price today. I will have to pass."
-        elif action == 5:
-            return f"I appreciate your offer, but I know what this is worth. My price stands at ${sp:.0f}."
-        return f"My counter offer is ${sp:.0f}."
 
 # ==============================================================================
-# WEB SCRAPER
+# PLOTLY VISUALIZATION BUILDERS
 # ==============================================================================
-def scrape_product_url(url: str) -> dict:
-    info = {"url": url, "title": "", "price": None, "description": "", "key_features": [], "error": None}
-    if not url or not url.startswith(("http://", "https://")):
-        info["error"] = "Invalid URL: Must start with http:// or https://"
-        return info
-    try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for sel in ["h1", '[class*="product-title"]', '[id*="title"]', "title"]:
-            el = soup.select_one(sel)
-            if el and el.get_text(strip=True):
-                info["title"] = el.get_text(strip=True)[:120]
-                break
-        for pat in [r'\$\s*[\d,]+\.?\d*']:
-            m = re.search(pat, resp.text)
-            if m:
-                nums = re.findall(r'[\d,.]+', m.group())
-                if nums:
-                    try:
-                        p_val = float(nums[0].replace(',', ''))
-                        if p_val > 5.0:
-                            info["price"] = p_val
-                            break
-                    except Exception:
-                        pass
-        meta = soup.find("meta", attrs={"name": "description"})
-        info["description"] = (meta["content"][:300] if meta and meta.get("content") else " ".join(p.get_text(strip=True) for p in soup.find_all("p") if len(p.get_text(strip=True)) > 60)[:300])
-        info["key_features"] = [li.get_text(strip=True) for li in soup.find_all("li") if 10 < len(li.get_text(strip=True)) < 120][:8]
-    except Exception as e:
-        info["error"] = str(e)
-    return info
+def incongruence_gauge_chart(score: float) -> go.Figure:
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge+number",
+            value=round(float(score) * 100.0, 1),
+            number=dict(suffix="%", font=dict(color="#c9a05c", size=22)),
+            gauge=dict(
+                axis=dict(range=[0, 100]),
+                bar=dict(color="#c9a05c"),
+                steps=[
+                    dict(range=[0, 40], color="rgba(46, 204, 113, 0.14)"),
+                    dict(range=[40, 65], color="rgba(230, 126, 34, 0.16)"),
+                    dict(range=[65, 100], color="rgba(212, 87, 74, 0.22)"),
+                ],
+                threshold=dict(line=dict(color="#d4574a", width=2), value=45),
+            ),
+            title=dict(
+                text="Affect Incongruence / Bluff Index",
+                font=dict(color="#b8aa96", size=11),
+            ),
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=18, r=18, t=32, b=8),
+        height=175,
+    )
+    return fig
+
+
+def emotion_distribution_chart(
+    face_vec, fused_vec, privacy_mode: bool = False
+) -> go.Figure:
+    fp = [0.0] * 7 if privacy_mode else [round(v * 100, 1) for v in _safe_vec(face_vec)]
+    mp = [round(v * 100, 1) for v in _safe_vec(fused_vec)]
+    fig = go.Figure()
+    if not privacy_mode:
+        fig.add_trace(
+            go.Bar(
+                name="Face (ViT Crop)",
+                x=EMOTION_NAMES,
+                y=fp,
+                marker_color=EMOTION_COLORS,
+                text=[f"{p:.0f}%" for p in fp],
+                textposition="outside",
+            )
+        )
+    fig.add_trace(
+        go.Bar(
+            name="Text-Only Fused" if privacy_mode else "Fused Affect",
+            x=EMOTION_NAMES,
+            y=mp,
+            marker_color=(
+                EMOTION_COLORS if privacy_mode else ["rgba(232,220,200,0.22)"] * 7
+            ),
+            marker_line=dict(color=EMOTION_COLORS, width=2),
+            text=[f"{p:.0f}%" for p in mp],
+            textposition="outside",
+        )
+    )
+    fig.update_layout(
+        barmode="group",
+        xaxis=dict(showgrid=False, tickfont=dict(color="#cbbba2", size=11)),
+        yaxis=dict(range=[0, 118], showticklabels=False, showgrid=False),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1.0,
+            font=dict(color="#b8aa96", size=10),
+            bgcolor="rgba(0,0,0,0)",
+        ),
+        margin=dict(l=8, r=8, t=24, b=8),
+        height=230,
+    )
+    return fig
+
+
+def coaching_timeline_chart(state: dict) -> go.Figure:
+    """
+    Dual-axis Plotly timeline:
+    - Left Y-axis ($): Seller Target Trajectory, Counterpart Offers, and BATNA Floor.
+    - Right Y-axis (%): Fused Negative Affect & Positive Affect per turn.
+    - Annotated markers for `frustration_spike` and high-incongruence `bluff` events.
+    """
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    turns = int(state.get("turn", 0))
+    lp = float(state.get("listing_price", 200.0))
+    ma = float(state.get("min_acceptable", 120.0))
+    price_hist = list(state.get("price_history") or [lp])
+
+    x_price = list(range(len(price_hist)))
+    fig.add_trace(
+        go.Scatter(
+            x=x_price,
+            y=price_hist,
+            mode="lines+markers",
+            name="Assistant Target ($)",
+            line=dict(color="#c9a05c", width=3),
+            marker=dict(size=8, color="#c9a05c"),
+        ),
+        secondary_y=False,
+    )
+
+    # BATNA floor horizontal line
+    max_x = max(turns, 1)
+    fig.add_trace(
+        go.Scatter(
+            x=[0, max_x],
+            y=[ma, ma],
+            mode="lines",
+            name=f"BATNA Floor (${ma:.0f})",
+            line=dict(color="#d4574a", width=2, dash="dash"),
+        ),
+        secondary_y=False,
+    )
+
+    # Counterpart offers aligned to their exact turn index (1..turns)
+    turn_offers = state.get("turn_buyer_offers") or []
+    offer_x = [idx + 1 for idx, val in enumerate(turn_offers) if val is not None]
+    offer_y = [float(val) for val in turn_offers if val is not None]
+    if offer_x:
+        fig.add_trace(
+            go.Scatter(
+                x=offer_x,
+                y=offer_y,
+                mode="lines+markers",
+                name="Counterpart Offer ($)",
+                line=dict(color="#5bc0de", width=2.5, dash="dot"),
+                marker=dict(size=8, symbol="diamond", color="#5bc0de"),
+            ),
+            secondary_y=False,
+        )
+
+    # Negative & Positive Affect trajectories across turns 1..N
+    fused_hist = state.get("fused_emotion_history") or []
+    if fused_hist:
+        t_axis = list(range(1, len(fused_hist) + 1))
+        neg_series = [
+            round((float(v[IDX_ANG]) + float(v[IDX_DIS]) + float(v[IDX_FEA])) * 100.0, 1)
+            for v in fused_hist
+        ]
+        pos_series = [
+            round((float(v[IDX_HAP]) + float(v[IDX_SUR])) * 100.0, 1)
+            for v in fused_hist
+        ]
+
+        fig.add_trace(
+            go.Scatter(
+                x=t_axis,
+                y=neg_series,
+                mode="lines+markers",
+                name="Negative Affect (%)",
+                line=dict(color="#e67e22", width=2),
+                fill="tozeroy",
+                fillcolor="rgba(212, 87, 74, 0.10)",
+            ),
+            secondary_y=True,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=t_axis,
+                y=pos_series,
+                mode="lines+markers",
+                name="Positive Affect (%)",
+                line=dict(color="#2ecc71", width=2),
+            ),
+            secondary_y=True,
+        )
+
+        # Annotate frustration spikes and bluff turns from timeline_events & bluff_history
+        events = state.get("timeline_events") or []
+        bluff_hist = state.get("bluff_history") or []
+        spike_x, spike_y, spike_texts = [], [], []
+        bluff_x, bluff_y, bluff_texts = [], [], []
+
+        for ev in events:
+            t_idx = int(ev.get("turn", 0))
+            if ev.get("frustration_spike") and 1 <= t_idx <= len(neg_series):
+                spike_x.append(t_idx)
+                spike_y.append(neg_series[t_idx - 1])
+                spike_texts.append(ev.get("event_note", "Frustration Spike"))
+
+        for idx, b_val in enumerate(bluff_hist):
+            t_idx = idx + 1
+            if float(b_val) > 0.45 and 1 <= t_idx <= len(neg_series):
+                bluff_x.append(t_idx)
+                bluff_y.append(neg_series[t_idx - 1])
+                bluff_texts.append(f"Turn {t_idx}: Incongruence/Bluff ({float(b_val):.0%})")
+
+        if spike_x:
+            fig.add_trace(
+                go.Scatter(
+                    x=spike_x,
+                    y=spike_y,
+                    mode="markers+text",
+                    name="⚡ Frustration Spike",
+                    text=["⚡ Spike"] * len(spike_x),
+                    textposition="top center",
+                    hovertext=spike_texts,
+                    marker=dict(
+                        size=14,
+                        symbol="star",
+                        color="#ff5252",
+                        line=dict(width=1.5, color="#ffffff"),
+                    ),
+                ),
+                secondary_y=True,
+            )
+
+        if bluff_x:
+            fig.add_trace(
+                go.Scatter(
+                    x=bluff_x,
+                    y=bluff_y,
+                    mode="markers+text",
+                    name="🎭 Bluff Alert",
+                    text=["🎭 Bluff"] * len(bluff_x),
+                    textposition="bottom center",
+                    hovertext=bluff_texts,
+                    marker=dict(
+                        size=13,
+                        symbol="triangle-up",
+                        color="#f0c040",
+                        line=dict(width=1.5, color="#1a1400"),
+                    ),
+                ),
+                secondary_y=True,
+            )
+
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(22,19,16,0.65)",
+        hovermode="x unified",
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0.0,
+            font=dict(color="#cbbba2", size=11),
+        ),
+        margin=dict(l=16, r=16, t=42, b=16),
+        height=370,
+    )
+    fig.update_xaxes(
+        title_text="Negotiation Turn",
+        dtick=1,
+        gridcolor="rgba(255,255,255,0.06)",
+        tickfont=dict(color="#b8aa96"),
+    )
+    fig.update_yaxes(
+        title_text="Price ($)",
+        gridcolor="rgba(255,255,255,0.06)",
+        tickprefix="$",
+        tickfont=dict(color="#c9a05c"),
+        secondary_y=False,
+    )
+    fig.update_yaxes(
+        title_text="Affect Intensity (%)",
+        range=[0, 105],
+        showgrid=False,
+        ticksuffix="%",
+        tickfont=dict(color="#e67e22"),
+        secondary_y=True,
+    )
+    return fig
+
 
 # ==============================================================================
-# RL NEGOTIATION AGENT 
+# SESSION STATE & FRAGMENT TELEMETRY PANEL
 # ==============================================================================
-class RLNegotiationAgent:
-    MAX_TURNS = 25
+def _ss(key: str, default):
+    if key not in st.session_state:
+        st.session_state[key] = default
 
-    def __init__(self, rl_model):
-        self.rl_model = rl_model
-        self.nlp = NLPEngine()
-        self.reset(200, 120, "Item")
 
-    def reset(self, listing_price, min_acceptable, product_name, product_info=None):
-        self.product_name = product_name
-        self.product_info = product_info or {}
-        self.state = {
-            "turn": 0,
-            "listing_price": float(listing_price),
-            "seller_price": float(listing_price),
-            "min_acceptable": float(min_acceptable),
-            "buyer_price": None,
-            "total_concessions_made": 0,
-            "patience": WA_PATIENCE_START,
-            "nonsense_streak": 0,
-            "negative_streak": 0,
-            "stall_turns": 0,
-            "rounds_since_concession": 0,
-            "last_buyer_price": None,
-            "offer_history": collections.deque(maxlen=WA_REPEAT_N),
-            "price_history": [float(listing_price)],
-            "negotiation_over": False,
+def _start_session(
+    listing_price: float,
+    min_acceptable: float,
+    product_name: str,
+    profile_id: str,
+    product_info: Optional[dict] = None,
+) -> None:
+    info = product_info or {}
+    st.session_state.product_info = info
+    st.session_state.agent.reset(
+        listing_price=listing_price,
+        min_acceptable=min_acceptable,
+        product_name=product_name,
+        product_info=info,
+        profile_id=profile_id,
+    )
+    prof = get_profile(profile_id)
+    counterpart = prof.get("counterpart_label", "Buyer")
+    desc_snippet = f" ({info.get('description', '')[:70]}…)" if info.get("description") else ""
+    st.session_state.messages = [
+        {
+            "role": "assistant",
+            "content": (
+                f"Welcome! **{product_name}** is listed at **${listing_price:.0f}**{desc_snippet}. "
+                f"As your counterpart, what offer or question would you like to open with, {counterpart}?"
+            ),
+            "action": "opening_anchor",
+            "rationale": (
+                f"Initialized '{prof.get('label', profile_id)}' anchor at ${listing_price:.2f} "
+                f"(BATNA floor ${min(min_acceptable, listing_price):.2f})."
+            ),
+            "modality": (
+                "text_only_fallback"
+                if st.session_state.get("privacy_mode")
+                else "multimodal"
+            ),
+            "event_note": None,
+            "frustration_spike": False,
+            "walkaway": False,
             "deal_made": False,
-            "walkaway_reason": None,
-            "face_emotion_history": [],
-            "fused_emotion_history": [],
-            "bluff_history": [],
-            "actions": []
+            "agreed_price": None,
+            "reason": None,
+            "is_bluff": False,
         }
+    ]
+    st.session_state.started = True
+    st.session_state.face_vec = list(_NEUTRAL_VEC)
+    st.session_state.last_text_vec = list(_NEUTRAL_VEC)
+    st.session_state.fused_vec = list(_NEUTRAL_VEC)
+    st.session_state.bluff_score = 0.0
+    st.session_state.last_debug = {}
+    st.session_state.pending_input = None
+    st.session_state.coaching_recap = ""
 
-    def _get_observation(self, emotion_vec: np.ndarray, bluff_prob: float) -> np.ndarray:
-        s = self.state
-        norm = lambda x: float(np.clip(x / max(s["listing_price"], 1e-8), 0.0, 1.0))
-        padded = np.zeros(5, dtype=np.float32)
-        hist = [norm(p) for p in s["price_history"]]
-        padded[:min(5, len(hist))] = hist[-5:]
-        
-        current_buyer = s["buyer_price"] if s["buyer_price"] is not None else (s["listing_price"] * 0.55)
-        gap_norm = norm(s["seller_price"] - current_buyer)
-        turn_norm = min(float(s["turn"]) / self.MAX_TURNS, 1.0)
-        patience_norm = float(np.clip(s["patience"] / WA_PATIENCE_START, 0.0, 1.0))
-        product_score = float(np.clip(np.log10(max(s["listing_price"], 1.0)) / np.log10(5000.0), 0.0, 1.0))
 
-        obs = np.concatenate([
-            [norm(s["seller_price"])],
-            [turn_norm],
-            emotion_vec,
-            padded,
-            [gap_norm],
-            [patience_norm],
-            [0.5],
-            [min(s["rounds_since_concession"] / 5.0, 1.0)],
-            [min(s["total_concessions_made"] / 6.0, 1.0)],
-            [float(np.clip(bluff_prob, 0.0, 1.0))],
-            [min(s["nonsense_streak"] / WA_NONSENSE_N, 1.0)],
-            [min(s["stall_turns"] / WA_STALL_N, 1.0)],
-            [min(s["negative_streak"] / WA_NEGATIVE_N, 1.0)],
-            [product_score]
-        ]).astype(np.float32)
-        return obs
+@st.fragment(run_every=1.0)
+def render_live_telemetry_panel() -> None:
+    """
+    Auto-refreshing 1 Hz telemetry panel isolated in a Streamlit fragment
+    so live camera metrics, bars, and charts update smoothly without resetting chat input.
+    """
+    bridge: VisionBridge = st.session_state.vision_bridge
+    priv: bool = bool(st.session_state.privacy_mode)
+    tel: VisionTelemetry = bridge.snapshot()
+    agent: RLNegotiationAgent = st.session_state.agent
+    s = agent.state
 
-    def _check_walkaway(self, buyer_offered, face_vec):
-        s = self.state
-        lp = s["listing_price"]
-        
-        if s["turn"] >= self.MAX_TURNS:
-            return True, f"Maximum turns reached ({self.MAX_TURNS}) without agreement."
-            
-        if buyer_offered is not None and buyer_offered < lp * WA_INSULT_RATIO:
-            return True, f"${buyer_offered:.0f} is below 30% of asking price."
-            
-        hist = list(s["offer_history"])
-        if buyer_offered is not None and len(hist) >= WA_REPEAT_N and all(abs(p - buyer_offered) < 1.0 for p in hist[-WA_REPEAT_N:]):
-            return True, f"Same offer repeated {WA_REPEAT_N}× in a row."
-            
-        if s["nonsense_streak"] >= WA_NONSENSE_N:
-            return True, f"No real offer in {WA_NONSENSE_N} consecutive turns."
-            
-        if s["patience"] <= 0:
-            return True, "Patience exhausted — no progress."
-            
-        if s["negative_streak"] >= WA_NEGATIVE_N:
-            return True, f"Sustained negative emotion for {WA_NEGATIVE_N} turns."
-            
-        if s["stall_turns"] >= WA_STALL_N:
-            return True, f"Buyer price stalled for {WA_STALL_N} turns."
-            
-        return False, None
+    live_face = _safe_vec(_NEUTRAL_VEC) if priv else _safe_vec(tel.emotion_vec)
+    live_conf = 0.0 if priv else float(tel.confidence)
+    live_attn = 0.0 if priv else float(tel.attention_score)
+    last_text = _safe_vec(st.session_state.get("last_text_vec", _NEUTRAL_VEC))
 
-    def _fallback_action(self, face_vec, fused_vec, bluff_score, intent, gap):
-        if intent == "accept" or gap <= 0.01:
-            return 4
-        if bluff_score > 0.45 or intent == "question":
-            return 5
-        if face_vec[IDX_HAP] > 0.45 and gap < 0.08:
-            return 4
-        conc = self.state["total_concessions_made"]
-        if gap > 0.30:
-            return 2 if conc < 2 else 3
-        if gap > 0.15:
-            return 1 if conc < 3 else 0
-        return 0
+    # Keep latest camera vector accessible for the next chat turn submission
+    st.session_state.face_vec = live_face.tolist()
+    st.session_state.vision_confidence = live_conf
 
-    def process_message(self, user_message: str, face_vec: np.ndarray, fused_vec: np.ndarray, bluff_score: float) -> dict:
-        s = self.state
-        if s["negotiation_over"]:
-            return {
-                "response": "The negotiation has ended.",
-                "action_name": "accept_deal" if s.get("deal_made") else "walk_away",
-                "face_vec": face_vec.tolist(),
-                "fused_vec": fused_vec.tolist(),
-                "bluff_score": bluff_score,
-                "walkaway": not s.get("deal_made"),
-                "deal_made": s.get("deal_made", False),
-                "reason": s["walkaway_reason"],
-                "patience": s["patience"],
-                "is_bluff": False
-            }
+    fusion_live = fuse_affect(
+        live_face, last_text, vision_confidence=live_conf, privacy_mode=priv
+    )
+    w_vis_pct = int(round(fusion_live["w_vis"] * 100))
+    w_txt_pct = 100 - w_vis_pct
 
-        s["turn"] += 1
-        s["face_emotion_history"].append(face_vec.tolist())
-        s["fused_emotion_history"].append(fused_vec.tolist())
-        s["bluff_history"].append(bluff_score)
-        
-        intent = classify_intent(user_message)
-        buyer_offered = extract_price(user_message)
+    # Displayed fused vector reflects latest turn or live preview before turn 1
+    shown_fused = (
+        fusion_live["fused_vec"]
+        if s["turn"] == 0
+        else _safe_vec(st.session_state.get("fused_vec", fusion_live["fused_vec"]))
+    )
+    shown_bluff = (
+        0.0
+        if priv
+        else float(st.session_state.get("bluff_score", 0.0))
+    )
 
-        if buyer_offered is not None:
-            s["offer_history"].append(buyer_offered)
-            s["buyer_price"] = buyer_offered
-            s["last_buyer_price"] = buyer_offered
-            s["nonsense_streak"] = 0
-        else:
-            if s["buyer_price"] is None:
-                s["buyer_price"] = s["listing_price"] * 0.55
-            if intent in ("general", "reject") and bluff_score < 0.2:
-                s["nonsense_streak"] += 1
+    with st.container(border=True):
+        hdr_l, hdr_r = st.columns([3, 2])
+        with hdr_l:
+            st.markdown("#### 🧠 Live Multimodal Telemetry")
+        with hdr_r:
+            if priv:
+                st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+            elif tel.face_detected and live_conf >= 0.25:
+                st.badge(f"📸 Multimodal • {tel.fps:.1f} FPS", color="green")
             else:
-                s["nonsense_streak"] = 0
+                st.badge(f"⚠️ Text Fallback • {tel.fps:.1f} FPS", color="yellow")
 
-        # Update emotion and stall streaks
-        s["negative_streak"] = s["negative_streak"] + 1 if (face_vec[IDX_ANG] + face_vec[IDX_DIS]) > 0.35 else 0
-        if s["last_buyer_price"] is not None and buyer_offered is not None and len(s["offer_history"]) > 1:
-            prev = list(s["offer_history"])[-2]
-            s["stall_turns"] = s["stall_turns"] + 1 if abs(buyer_offered - prev) < 1.0 else 0
-        else:
-            s["stall_turns"] = 0
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Turn", f"{s['turn']}/{agent.MAX_TURNS}", border=True)
+        k2.metric("Target ($)", f"${s['seller_price']:.0f}", border=True)
+        k3.metric("BATNA ($)", f"${s['min_acceptable']:.0f}", border=True)
+        k4.metric(
+            "Vision FPS",
+            "OFF" if priv else f"{tel.fps:.1f}",
+            border=True,
+        )
 
-        gap = (s["seller_price"] - s["buyer_price"]) / max(s["listing_price"], 1e-8)
-        if gap > 0.25:
-            s["patience"] -= 2
-        elif gap > 0.10:
-            s["patience"] -= 1
-        if face_vec[IDX_HAP] > 0.35 and gap < 0.12:
-            s["patience"] = min(s["patience"] + 1, WA_PATIENCE_START)
+        # Progress & fusion split bars
+        b1, b2 = st.columns(2)
+        with b1:
+            st.progress(
+                live_conf,
+                text=(
+                    "Visual Confidence: Disabled (Privacy Mode)"
+                    if priv
+                    else f"Visual Confidence: {live_conf:.0%}"
+                ),
+            )
+            pose_summary = (
+                "Head-Pose Attention: Off"
+                if priv
+                else (
+                    f"Head-Pose Attention: {live_attn:.0%} "
+                    f"(Y:{tel.yaw:+.0f}° P:{tel.pitch:+.0f}°)"
+                )
+            )
+            st.progress(live_attn, text=pose_summary)
 
-        should_walk, reason = self._check_walkaway(buyer_offered, face_vec)
+        with b2:
+            st.progress(
+                fusion_live["w_vis"],
+                text=f"Fusion Split — Vision {w_vis_pct}% | Text {w_txt_pct}%",
+            )
+            pat_ratio = float(np.clip(s["patience"] / WA_PATIENCE_START, 0.0, 1.0))
+            st.progress(
+                pat_ratio,
+                text=f"Assistant Patience: {s['patience']}/{WA_PATIENCE_START}",
+            )
 
-        # Strategy Selection
-        deal_reached = False
-        if buyer_offered is not None and buyer_offered >= s["seller_price"] and buyer_offered >= s["min_acceptable"]:
-            action = 4
-            deal_reached = True
-        elif should_walk:
-            action = 6
-            s["negotiation_over"] = True
-            s["walkaway_reason"] = reason
-        elif self.rl_model is not None:
-            # Policy uses the 24-dim fused psychological state
-            action = int(self.rl_model.predict(self._get_observation(fused_vec, bluff_score), deterministic=True)[0])
-            if action == 4:
-                if s["buyer_price"] is None or s["buyer_price"] < s["min_acceptable"]:
-                    action = 0
-                else:
-                    deal_reached = True
-            if intent in ["greeting", "general", "question"] and not buyer_offered and action in [1, 2, 3, 4]:
-                action = 0
-            if s["turn"] <= 2 and action in [1, 2, 4]:
-                action = 0
-        else:
-            action = self._fallback_action(face_vec, fused_vec, bluff_score, intent, gap)
-            if action == 4:
-                deal_reached = True
+        g_col, s_col = st.columns([3, 2])
+        with g_col:
+            st.plotly_chart(
+                incongruence_gauge_chart(shown_bluff),
+                width="stretch",
+                config={"displayModeBar": False},
+                key="frag_incongruence_gauge",
+            )
+        with s_col:
+            st.caption("**Guardrail Counters**")
+            st.metric(
+                "Negative Streak",
+                f"{s['negative_streak']} / {WA_NEGATIVE_N}",
+                border=True,
+            )
+            st.metric(
+                "Stall / Nonsense",
+                f"{s['stall_turns']}/{WA_STALL_N} • {s['nonsense_streak']}/{WA_NONSENSE_N}",
+                border=True,
+            )
 
-        sp = s["seller_price"]
-        if action == 1:
-            sp = max(sp * 0.96, s["min_acceptable"])
-            s["total_concessions_made"] += 1
-            s["rounds_since_concession"] = 0
-        elif action == 2:
-            sp = max(sp * 0.90, s["min_acceptable"])
-            s["total_concessions_made"] += 1
-            s["rounds_since_concession"] = 0
-        elif action == 3:
-            sp = max(sp * 0.985, s["min_acceptable"])
-            s["total_concessions_made"] += 1
-            s["rounds_since_concession"] = 0
-        elif action == 4 or deal_reached:
-            action = 4
-            sp = s["buyer_price"] if (s["buyer_price"] is not None and s["buyer_price"] >= s["min_acceptable"]) else sp
-            s["deal_made"] = True
-            s["negotiation_over"] = True
-            s["rounds_since_concession"] += 1
-        else:
-            s["rounds_since_concession"] = s.get("rounds_since_concession", 0) + 1
+        st.plotly_chart(
+            emotion_distribution_chart(live_face, shown_fused, privacy_mode=priv),
+            width="stretch",
+            config={"displayModeBar": False},
+            key="frag_emotion_bars",
+        )
 
-        s["seller_price"] = sp
-        s["price_history"].append(sp)
 
-        response = self.nlp.generate(
-            action, face_vec, fused_vec, sp,
+# ==============================================================================
+# MAIN STREAMLIT APPLICATION
+# ==============================================================================
+def render_app():
+    st.set_page_config(
+        page_title="ADAPT — Multimodal Negotiation Assistant",
+        page_icon="🧠",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+
+    _ss("agent", None)
+    _ss("messages", [])
+    _ss("started", False)
+    _ss("face_vec", list(_NEUTRAL_VEC))
+    _ss("last_text_vec", list(_NEUTRAL_VEC))
+    _ss("fused_vec", list(_NEUTRAL_VEC))
+    _ss("bluff_score", 0.0)
+    _ss("last_debug", {})
+    _ss("product_info", {})
+    _ss("pending_input", None)
+    _ss("profile_id", DEFAULT_PROFILE_ID)
+    _ss("vision_confidence", 0.0)
+    _ss("privacy_mode", False)
+    _ss("coaching_recap", "")
+    _ss("vision_bridge", None)
+
+    _, text_pipe = load_models()
+    rl_model = load_rl_model()
+    profiles = load_profiles()
+
+    if st.session_state.vision_bridge is None:
+        st.session_state.vision_bridge = VisionBridge(get_shared_vision_pipeline())
+
+    if st.session_state.agent is None:
+        st.session_state.agent = RLNegotiationAgent(
+            rl_model=rl_model,
+            profile_id=st.session_state.profile_id,
+        )
+
+    # ------------------------------------------------------------------
+    # SIDEBAR: Domain Profile Selector, Privacy Mode & Session Setup
+    # ------------------------------------------------------------------
+    with st.sidebar:
+        st.header("⚙️ Session & Controls")
+
+        privacy_toggled = st.toggle(
+            "🔒 Privacy Mode (Text-Only)",
+            value=bool(st.session_state.privacy_mode),
+            key="privacy_toggle",
+            help="Immediately disables camera perception and switches affect fusion to 100% text-only.",
+        )
+        st.session_state.privacy_mode = privacy_toggled
+        st.session_state.vision_bridge.set_privacy_mode(privacy_toggled)
+        if privacy_toggled:
+            st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+
+        st.divider()
+
+        profile_keys = list(profiles.keys())
+        current_idx = (
+            profile_keys.index(st.session_state.profile_id)
+            if st.session_state.profile_id in profile_keys
+            else 0
+        )
+        selected_pid = st.selectbox(
+            "Domain Profile",
+            options=profile_keys,
+            index=current_idx,
+            key="profile_selectbox",
+            format_func=lambda pid: profiles[pid].get("label", pid),
+        )
+        profile_changed = selected_pid != st.session_state.profile_id
+        st.session_state.profile_id = selected_pid
+        active_prof = get_profile(selected_pid)
+
+        st.caption(f"**Role Framing:** {active_prof.get('role_framing', '')}")
+        st.caption(f"**Tone Policy:** {active_prof.get('tone_policy', '')}")
+
+        def_lp = int(active_prof.get("default_listing_price", 200))
+        def_ma = max(
+            1, int(round(def_lp * float(active_prof.get("batna_floor_ratio", 0.60))))
+        )
+        def_pn = active_prof.get("default_product", "Wireless Headphones")
+
+        setup_tab_m, setup_tab_u = st.tabs(["📝 Manual", "🔗 Product URL"])
+        with setup_tab_m:
+            pn = st.text_input(
+                "Product / Deal Name",
+                value=def_pn,
+                key=f"pn_{selected_pid}",
+            )
+            lp = st.number_input(
+                "Listing / Target Price ($)",
+                value=def_lp,
+                min_value=1,
+                key=f"lp_{selected_pid}",
+            )
+            ma = st.number_input(
+                "BATNA Floor / Min Acceptable ($)",
+                value=def_ma,
+                min_value=1,
+                max_value=max(1, int(lp)),
+                key=f"ma_{selected_pid}",
+            )
+            if st.button(
+                "🚀 Start / Reset Session",
+                type="primary",
+                width="stretch",
+                key="start_reset_btn",
+            ):
+                _start_session(lp, ma, pn, selected_pid)
+                st.rerun()
+
+        with setup_tab_u:
+            url_in = st.text_input("Product URL", "", placeholder="https://…")
+            lp_ov = st.number_input(
+                "Override Target Price ($, 0=auto)", value=0, min_value=0
+            )
+            if st.button("🌐 Fetch URL & Start", width="stretch"):
+                with st.spinner("Scraping product metadata…"):
+                    info = scrape_product_url(url_in)
+                if info.get("error"):
+                    st.warning(f"Scrape fallback: {info['error']}")
+                pname = info.get("title") or def_pn
+                ulp = (
+                    float(lp_ov)
+                    if lp_ov > 0
+                    else (float(info["price"]) if info.get("price") else float(def_lp))
+                )
+                uma = round(ulp * float(active_prof.get("batna_floor_ratio", 0.68)), 2)
+                _start_session(ulp, uma, pname, selected_pid, product_info=info)
+                st.rerun()
+
+        # Auto-initialize default session on first load or unstarted profile switch
+        if not st.session_state.started or (
+            profile_changed and st.session_state.agent.state.get("turn", 0) == 0
+        ):
+            _start_session(lp, ma, pn, selected_pid)
+
+    # ------------------------------------------------------------------
+    # PROCESS PENDING CHAT TURN
+    # ------------------------------------------------------------------
+    _pending = st.session_state.get("pending_input")
+    if _pending and st.session_state.get("started"):
+        with st.spinner("🧠 Evaluating affect fusion & PPO strategy..."):
+            _text = _pending["text"]
+            _priv = bool(_pending.get("privacy_mode", False))
+            _face = (
+                _safe_vec(_NEUTRAL_VEC)
+                if _priv
+                else np.array(_pending["face_vec"], dtype="float32")
+            )
+            _vconf = 0.0 if _priv else float(_pending.get("vision_confidence", 0.0))
+            _text_vec = text_emotion_from_message(_text, text_pipe)
+            _fusion = fuse_affect(_face, _text_vec, _vconf, privacy_mode=_priv)
+            _fused = _fusion["fused_vec"]
+            _bluff = compute_incongruence_score(
+                _face, _text_vec, _vconf, privacy_mode=_priv
+            )
+            _result = st.session_state.agent.process_message(
+                _text,
+                _face,
+                _fused,
+                _bluff,
+                vision_confidence=_vconf,
+                privacy_mode=_priv,
+                text_vec=_text_vec,
+            )
+
+        st.session_state.last_text_vec = _text_vec.tolist()
+        st.session_state.fused_vec = _result["fused_vec"]
+        st.session_state.bluff_score = _result["bluff_score"]
+        st.session_state.last_debug = _result
+        st.session_state.coaching_recap = ""  # Invalidate cached recap after new turn
+
+        latest_ev = _result.get("latest_event") or {}
+        st.session_state.messages.append(
             {
-                "product_name": self.product_name,
-                "intent": intent,
-                "buyer_offered": buyer_offered,
-                "listing_price": s["listing_price"],
-                "concessions_made": s["total_concessions_made"],
-                "key_features": self.product_info.get("key_features", []),
-                "description": self.product_info.get("description", "")
+                "role": "assistant",
+                "content": _result["response"],
+                "action": _result["action_name"],
+                "rationale": _result.get("decision_rationale", ""),
+                "coaching_hint": _result.get("coaching_hint", ""),
+                "modality": _result.get("active_modality", "multimodal"),
+                "w_vis": _result.get("w_vis", 0.0),
+                "w_text": _result.get("w_text", 1.0),
+                "event_note": latest_ev.get("event_note"),
+                "frustration_spike": bool(latest_ev.get("frustration_spike", False)),
+                "walkaway": _result.get("walkaway", False),
+                "deal_made": _result.get("deal_made", False),
+                "agreed_price": _result.get("agreed_price"),
+                "reason": _result.get("reason"),
+                "is_bluff": _result.get("is_bluff", False),
             }
         )
-        s["actions"].append(action)
+        st.session_state.pending_input = None
 
-        return {
-            "response": response,
-            "action_name": ACTION_NAMES.get(action, "stay_firm"),
-            "face_vec": face_vec.tolist(),
-            "fused_vec": fused_vec.tolist(),
-            "bluff_score": bluff_score,
-            "walkaway": action == 6,
-            "deal_made": s.get("deal_made", False),
-            "reason": reason if action == 6 else None,
-            "patience": s["patience"],
-            "is_bluff": action == 5 and bluff_score > 0.45
-        }
-
-# ==============================================================================
-# UI COMPONENTS
-# ==============================================================================
-def radar_chart(vec, title="", color="#c9a05c"):
-    v=_safe_vec(vec).tolist(); vals=v+[v[0]]; names=EMOTION_NAMES+[EMOTION_NAMES[0]]
-    fig=go.Figure(go.Scatterpolar(r=vals,theta=names,fill="toself",fillcolor="rgba(201,160,92,0.10)",line=dict(color=color,width=2.5)))
-    fig.update_layout(title=dict(text=title,font=dict(color="#a89880",size=10)),polar=dict(bgcolor="rgba(20,17,14,0.7)",radialaxis=dict(visible=True,range=[0,1],tickvals=[.25,.5,.75],ticktext=["25","50","75"],tickfont=dict(color="#555",size=7)),angularaxis=dict(tickfont=dict(color="#c9a05c",size=10))),paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",showlegend=False,margin=dict(l=45,r=45,t=30,b=25),height=255)
-    return fig
-
-def bar_chart_7(face_vec, fused_vec):
-    fp=[round(v*100,1) for v in _safe_vec(face_vec)]; mp=[round(v*100,1) for v in _safe_vec(fused_vec)]
-    fig=go.Figure()
-    fig.add_trace(go.Bar(name="Face",x=EMOTION_NAMES,y=fp,marker_color=EMOTION_COLORS,text=[f"{p:.1f}%" for p in fp],textposition="outside"))
-    fig.add_trace(go.Bar(name="Fused",x=EMOTION_NAMES,y=mp,marker_color=["rgba(255,255,255,0.2)"]*7,marker_line=dict(color=EMOTION_COLORS,width=2),text=[f"{p:.1f}%" for p in mp],textposition="outside"))
-    fig.update_layout(barmode="group",xaxis=dict(showgrid=False),yaxis=dict(range=[0,115],showticklabels=False,showgrid=False),paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",legend=dict(font=dict(color="#a89880",size=9),bgcolor="rgba(0,0,0,0)"),margin=dict(l=5,r=5,t=5,b=5),height=220)
-    return fig
-
-def bluff_gauge(score):
-    fig=go.Figure(go.Indicator(mode="gauge+number",value=round(score*100,1),number=dict(suffix="%",font=dict(color="#c9a05c",size=22)),gauge=dict(axis=dict(range=[0,100]),bar=dict(color="#c9a05c"),steps=[dict(range=[0,40],color="rgba(60,200,60,0.12)"),dict(range=[40,65],color="rgba(255,165,0,0.12)"),dict(range=[65,100],color="rgba(200,50,50,0.18)")],threshold=dict(line=dict(color="#d4574a",width=2),value=65)),title=dict(text="🎭 Bluff Score",font=dict(color="#a89880",size=10))))
-    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)",margin=dict(l=20,r=20,t=30,b=10),height=175)
-    return fig
-
-# ==============================================================================
-# MAIN STREAMLIT APP
-# ==============================================================================
-st.set_page_config(page_title="ADAPT Pretrained", layout="wide", initial_sidebar_state="collapsed")
-st.markdown("""<style>.stApp{background:#0f0c0a!important;color:#e8dcc8;font-family:monospace}.wa-box{background:#1e0808;border:1px solid #d4574a;border-radius:6px;padding:8px 12px;margin-top:5px;font-size:13px;color:#d4574a}.bluff-box{background:#1a1400;border:1px solid #c9a05c;border-radius:6px;padding:6px 11px;margin-top:3px;font-size:12px;color:#c9a05c}.pat-bar{height:5px;border-radius:3px;background:#222;margin:3px 0 10px}.pat-fill{height:100%;transition:width .4s}</style>""", unsafe_allow_html=True)
-
-def _ss(k, v):
-    if k not in st.session_state: st.session_state[k] = v
-
-_ss("agent", None); _ss("messages", []); _ss("started", False); _ss("face_vec", _NEUTRAL_VEC); _ss("fused_vec", _NEUTRAL_VEC); _ss("bluff_score", 0.0); _ss("last_debug", {}); _ss("product_info", {}); _ss("pending_input",None)
-
-vm_pipe, text_pipe = load_models()
-rl_model = load_rl_model()
-
-if st.session_state.agent is None: st.session_state.agent = RLNegotiationAgent(rl_model)
-
-_pending = st.session_state.get("pending_input")
-if _pending and st.session_state.get("started"):
-    with st.spinner("🧠 ADAPT extracting HF semantics..."):
-        _text = _pending["text"]
-        _face = np.array(_pending["face_vec"], dtype="float32")
-        
-        # Pure HF Pipeline inference
-        _text_vec = text_emotion_from_message(_text, text_pipe)
-        
-        # 60% Vision / 40% Text Mathematical Fusion
-        _fused = _safe_vec((_face * 0.6) + (_text_vec * 0.4)) 
-        
-        _bluff = compute_bluff_score(_face, _text_vec)
-        _result = st.session_state.agent.process_message(_text, _face, _fused, _bluff)
-        
-    st.session_state.fused_vec, st.session_state.bluff_score, st.session_state.last_debug = _fused.tolist(), _bluff, _result
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": _result["response"],
-        "action": _result["action_name"],
-        "walkaway": _result.get("walkaway", False),
-        "deal_made": _result.get("deal_made", False),
-        "reason": _result.get("reason"),
-        "is_bluff": _result.get("is_bluff", False)
-    })
-    st.session_state.pending_input = None
-
-st.title("🧠 ADAPT — HF Pretrained Model Edition")
-st.markdown("**Active Stack:** `trpakov/vit-face-expression` (Vision) • `distilroberta-base` (Text) • `Gemini Flash` (NLG)")
-
-with st.expander("⚙️ Setup", expanded=not st.session_state.started):
-    tab_m, tab_u = st.tabs(["📝 Manual", "🔗 Product URL"])
-    with tab_m:
-        c1, c2, c3 = st.columns(3)
-        lp = c1.number_input("Listing Price ($)", value=200, min_value=1)
-        ma = c2.number_input("Min Acceptable ($)", value=120, min_value=1)
-        pn = c3.text_input("Product Name", "Wireless Headphones")
-        if st.button("🚀 Start Negotiation"):
-            st.session_state.agent.reset(lp, ma, pn)
-            st.session_state.messages = [{"role": "assistant", "content": f"Welcome! {pn} listed at ${lp:.0f}. What's your offer?", "action": "neutral", "walkaway": False, "deal_made": False, "reason": None, "is_bluff": False}]
-            for k, v in [("started", True), ("face_vec", _NEUTRAL_VEC), ("fused_vec", _NEUTRAL_VEC), ("bluff_score", 0.0), ("product_info", {})]:
-                st.session_state[k] = v
-            st.rerun()
-    with tab_u:
-        url_in = st.text_input("Product URL", "", placeholder="https://…")
-        lp_ov = st.number_input("Override Price ($, 0=auto)", value=0, min_value=0)
-        if st.button("🌐 Fetch & Start"):
-            with st.spinner("Scraping…"):
-                info = scrape_product_url(url_in)
-            pname, ulp = info.get("title") or "Product", float(lp_ov) if lp_ov > 0 else (float(info["price"]) if info.get("price") else 200.0)
-            uma = round(ulp * 0.68, 2)
-            st.session_state.product_info = info
-            st.session_state.agent.reset(ulp, uma, pname, product_info=info)
-            st.session_state.messages = [{"role": "assistant", "content": f"Welcome! {pname} at ${ulp:.0f}. {info.get('description','')[:60]} What's your offer?", "action": "neutral", "walkaway": False, "deal_made": False, "reason": None, "is_bluff": False}]
-            for k, v in [("started", True), ("face_vec", _NEUTRAL_VEC), ("fused_vec", _NEUTRAL_VEC), ("bluff_score", 0.0), ("pending_input", None)]:
-                st.session_state[k] = v
-            st.rerun()
-
-col_chat, col_brain = st.columns([1, 1])
-
-with col_chat:
-    st.subheader("💬 Chat")
-    ctx_cam = webrtc_streamer(
-        key="cam",
-        video_processor_factory=EmotionAnalyzer,
-        rtc_configuration=RTC_CONFIGURATION,
-        media_stream_constraints={
-            "video": {
-                "width": {"ideal": 480, "max": 640},
-                "height": {"ideal": 360, "max": 480},
-                "frameRate": {"ideal": 15, "max": 20},
-            },
-            "audio": False,
-        },
-        async_processing=True,
-    )
-    live_face = _NEUTRAL_VEC
-    if ctx_cam and ctx_cam.video_processor:
-        with ctx_cam.video_processor.lock:
-            live_face = list(ctx_cam.video_processor.latest_emotions)
-        st.session_state.face_vec = live_face
-
-    for msg in st.session_state.messages:
-        pref, atag = "**You:**" if msg["role"] == "user" else "**ADAPT:**", f" `{msg.get('action','')}`" if msg["role"] == "assistant" and msg.get("action") else ""
-        st.markdown(f"{pref} {msg['content']}{atag}")
-        if msg.get("deal_made"):
-            st.markdown(f'<div style="background:#081e08;border:1px solid #2ecc71;border-radius:6px;padding:8px 12px;margin-top:5px;font-size:13px;color:#2ecc71;">🎉 Deal Agreed! Price: ${s["seller_price"]:.2f}</div>', unsafe_allow_html=True)
-        if msg.get("walkaway") and msg.get("reason"):
-            st.markdown(f'<div class="wa-box">⚠️ Walk-away: {msg["reason"]}</div>', unsafe_allow_html=True)
-        if msg.get("is_bluff"):
-            st.markdown('<div class="bluff-box">🎭 Bluff detected</div>', unsafe_allow_html=True)
-
-    if st.session_state.agent and st.session_state.agent.state.get("negotiation_over"):
-        if st.session_state.agent.state.get("deal_made"):
-            st.success("🎉 Negotiation successfully completed — Deal Closed!")
-        else:
-            st.error("⚠️ Negotiation concluded — Seller has walked away.")
-    else:
-        user_input = st.chat_input("Make your offer or ask a question…")
-        if user_input and st.session_state.started:
-            st.session_state.messages.append({"role": "user", "content": user_input, "action": None, "walkaway": False, "deal_made": False, "reason": None, "is_bluff": False})
-            st.session_state.pending_input = {"text": user_input, "face_vec": list(live_face)}
-            st.rerun()
-        elif user_input:
-            st.warning("Start a negotiation first.")
-
-with col_brain:
-    st.subheader("🧠 XAI Brain")
+    # ------------------------------------------------------------------
+    # HEADER & ACTIVE BADGES
+    # ------------------------------------------------------------------
     s = st.session_state.agent.state
-    pat, pct = s["patience"], max(0,int(s["patience"]/WA_PATIENCE_START*100))
-    bc = "#c9a05c" if pct>50 else "#e67e22" if pct>25 else "#d4574a"
-    st.markdown(f"**Turn:** {s['turn']} | **Price:** ${s['seller_price']:.2f} | **Patience:** {pat}/{WA_PATIENCE_START}")
-    st.markdown(f'<div class="pat-bar"><div class="pat-fill" style="width:{pct}%;background:{bc}"></div></div>',unsafe_allow_html=True)
-    ca,cb,cc=st.columns(3)
-    ca.metric("Nonsense",s["nonsense_streak"],f"/{WA_NONSENSE_N}",delta_color="inverse")
-    cb.metric("Negative",s["negative_streak"],f"/{WA_NEGATIVE_N}",delta_color="inverse")
-    cc.metric("Stall",s["stall_turns"],f"/{WA_STALL_N}",delta_color="inverse")
-    st.plotly_chart(bluff_gauge(st.session_state.bluff_score),use_container_width=True,config={"displayModeBar":False})
-    r1,r2=st.columns(2)
-    with r1: st.plotly_chart(radar_chart(st.session_state.face_vec,"📸 Face","#5bc0de"),use_container_width=True,config={"displayModeBar":False})
-    with r2: st.plotly_chart(radar_chart(st.session_state.fused_vec,"🔀 Fused","#c9a05c"),use_container_width=True,config={"displayModeBar":False})
-    st.markdown("#### 📊 7 Emotions")
-    st.plotly_chart(bar_chart_7(st.session_state.face_vec,st.session_state.fused_vec),use_container_width=True,config={"displayModeBar":False})
-    if dbg := st.session_state.last_debug:
-        st.divider(); st.markdown("#### 🔍 Last Decision")
-        st.markdown(f"Action: `{dbg.get('action_name','—')}` | Bluff: `{dbg.get('is_bluff',False)}` | Walk: `{dbg.get('walkaway',False)}`")
-        if dbg.get("reason"): st.error(dbg["reason"])
+    active_profile = st.session_state.agent.profile
+
+    title_col, badge_col = st.columns([3, 2])
+    with title_col:
+        st.title("🧠 ADAPT Negotiation & Coaching Assistant")
+        st.caption(
+            f"**Profile:** `{active_profile.get('label')}` • "
+            f"**Deal:** `{st.session_state.agent.product_name}` • "
+            "MediaPipe FaceLandmarker + ViT + DistilRoBERTa + PPO RL + Gemini 2.5 Flash"
+        )
+    with badge_col:
+        with st.container(horizontal=True):
+            st.badge(f"Profile: {active_profile.get('label')}", color="blue")
+            if st.session_state.privacy_mode:
+                st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+            else:
+                st.badge("📸 Multimodal Camera Enabled", color="green")
+
+    # ------------------------------------------------------------------
+    # TWO-TAB WORKSPACE
+    # ------------------------------------------------------------------
+    tab_live, tab_coach = st.tabs(
+        [
+            "💬 Tab 1 — Live Negotiation Assistant",
+            "📈 Tab 2 — Post-Session Coaching & Timeline",
+        ]
+    )
+
+    # ==================================================================
+    # TAB 1: LIVE NEGOTIATION ASSISTANT
+    # ==================================================================
+    with tab_live:
+        col_left, col_right = st.columns([1.05, 0.95])
+
+        with col_left:
+            # 1) Camera Feed (immediately disabled when Privacy Mode is ON)
+            with st.container(border=True):
+                if st.session_state.privacy_mode:
+                    st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+                    st.caption(
+                        "Camera processing is disabled. Affect fusion is locked to "
+                        "**100% Text Semantics** (`w_vis = 0%`, `incongruence = 0%`)."
+                    )
+                elif _is_live_webrtc_runtime():
+                    webrtc_streamer(
+                        key="adapt_webrtc_cam",
+                        video_frame_callback=make_video_frame_callback(
+                            st.session_state.vision_bridge
+                        ),
+                        rtc_configuration=RTC_CONFIGURATION,
+                        media_stream_constraints={
+                            "video": {
+                                "width": {"ideal": 480, "max": 640},
+                                "height": {"ideal": 360, "max": 480},
+                                "frameRate": {"ideal": 15, "max": 20},
+                            },
+                            "audio": False,
+                        },
+                        async_processing=True,
+                    )
+                else:
+                    st.caption("📸 Camera stream inactive in headless test runner.")
+
+            # 2) Live Negotiation Chat + Compact "Why this move?" Badges
+            with st.container(border=True):
+                st.markdown("#### 💬 Negotiation Dialogue")
+                chat_box = st.container(height=360)
+                with chat_box:
+                    for msg in st.session_state.messages:
+                        with st.chat_message(msg["role"]):
+                            st.markdown(msg["content"])
+
+                            if msg["role"] == "assistant":
+                                mod_label = (
+                                    "🔒 Text-Only"
+                                    if msg.get("modality") == "text_only_fallback"
+                                    else "🔀 Multimodal"
+                                )
+                                action_tag = msg.get("action", "stay_firm")
+                                spike_tag = (
+                                    " • ⚡ Frustration Spike De-escalation"
+                                    if msg.get("frustration_spike")
+                                    else ""
+                                )
+                                bluff_tag = (
+                                    " • 🎭 Bluff Call"
+                                    if msg.get("is_bluff")
+                                    else ""
+                                )
+
+                                with st.expander(
+                                    f"Why this move? — `{action_tag}` ({mod_label}{spike_tag}{bluff_tag})",
+                                    expanded=False,
+                                ):
+                                    if msg.get("rationale"):
+                                        st.caption(f"**Decision Rationale:** {msg['rationale']}")
+                                    if msg.get("event_note"):
+                                        st.caption(f"**Event Alignment:** {msg['event_note']}")
+                                    if msg.get("coaching_hint"):
+                                        st.caption(f"💡 **Tactical Hint:** {msg['coaching_hint']}")
+
+                                if msg.get("deal_made"):
+                                    agreed_val = (
+                                        msg["agreed_price"]
+                                        if msg.get("agreed_price") is not None
+                                        else s["seller_price"]
+                                    )
+                                    st.success(
+                                        f"🎉 Deal Agreed at **${agreed_val:.2f}**!"
+                                    )
+                                if msg.get("walkaway") and msg.get("reason"):
+                                    st.error(f"⚠️ Walk-away: {msg['reason']}")
+
+                if s.get("negotiation_over"):
+                    if s.get("deal_made"):
+                        st.success(
+                            "🎉 Session complete — Deal closed! Open **Tab 2** for your Coaching Scorecard & Timeline."
+                        )
+                    else:
+                        st.warning(
+                            "⚠️ Session concluded — Assistant walked away to protect BATNA. Open **Tab 2** for Coaching Recap."
+                        )
+                else:
+                    user_input = st.chat_input(
+                        f"Send an offer or question on {st.session_state.agent.product_name}…",
+                        key="live_chat_input",
+                    )
+                    if user_input:
+                        snap = st.session_state.vision_bridge.snapshot()
+                        live_priv = bool(st.session_state.privacy_mode)
+                        snap_face = (
+                            list(_NEUTRAL_VEC)
+                            if live_priv
+                            else snap.emotion_vec.tolist()
+                        )
+                        snap_conf = 0.0 if live_priv else float(snap.confidence)
+
+                        st.session_state.messages.append(
+                            {
+                                "role": "user",
+                                "content": user_input,
+                            }
+                        )
+                        st.session_state.pending_input = {
+                            "text": user_input,
+                            "face_vec": snap_face,
+                            "vision_confidence": snap_conf,
+                            "privacy_mode": live_priv,
+                        }
+                        st.rerun()
+
+        with col_right:
+            render_live_telemetry_panel()
+
+    # ==================================================================
+    # TAB 2: POST-SESSION COACHING & TIMELINE
+    # ==================================================================
+    with tab_coach:
+        scorecard = compute_session_scorecard(s)
+
+        st.subheader("📊 Session Scorecard")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "Deal Status",
+            scorecard["deal_status"],
+            f"{scorecard['turns']} turn(s)",
+            border=True,
+        )
+        m2.metric(
+            "Final / Current vs Target",
+            f"${scorecard['final_price']:.2f}",
+            (
+                f"Target ${scorecard['listing_price']:.0f} • "
+                f"BATNA ${scorecard['min_acceptable']:.0f}"
+            ),
+            border=True,
+        )
+        m3.metric(
+            "Total Concessions",
+            f"{scorecard['total_concessions']}",
+            f"{scorecard['batna_retention_pct']:.0f}% BATNA margin retained",
+            border=True,
+        )
+        m4.metric(
+            "Avg Visual Confidence",
+            f"{scorecard['avg_visual_confidence']:.0%}",
+            (
+                "Text-Only / Camera Off"
+                if scorecard["avg_visual_confidence"] < 0.01
+                else f"{scorecard['frustration_spikes']} spike(s) • {scorecard['bluff_alerts']} bluff(s)"
+            ),
+            border=True,
+        )
+
+        with st.container(border=True):
+            st.markdown("#### 📈 Offer Trajectory & Affect Event Timeline")
+            st.caption(
+                "Tracks Assistant Target ($) and Counterpart Offers ($) against Negative & Positive Affect (%), "
+                "highlighting post-move frustration spikes (⚡) and incongruence/bluff alerts (🎭)."
+            )
+            st.plotly_chart(
+                coaching_timeline_chart(s),
+                width="stretch",
+                config={"displayModeBar": False},
+                key="coaching_dual_axis_timeline",
+            )
+
+            events = s.get("timeline_events") or []
+            if events:
+                with st.expander(f"📋 Turn-by-Turn Affect Event Log ({len(events)} turns)", expanded=False):
+                    for ev in events:
+                        icon = "⚡" if ev.get("frustration_spike") else "•"
+                        st.markdown(
+                            f"{icon} **Turn {ev.get('turn')}** "
+                            f"(`prev move: {ev.get('trigger_action') or 'opening'}`) — "
+                            f"{ev.get('event_note')}"
+                        )
+
+        with st.container(border=True):
+            recap_hdr_l, recap_hdr_r = st.columns([3, 1])
+            with recap_hdr_l:
+                st.markdown("#### 🎓 AI Negotiation Coaching Recap")
+                st.caption(
+                    "Synthesizes 3 actionable takeaways from your price discipline, emotional pacing, and BATNA retention."
+                )
+            with recap_hdr_r:
+                gen_clicked = st.button(
+                    "✨ Generate AI Coaching Recap",
+                    type="primary",
+                    width="stretch",
+                    key="generate_recap_btn",
+                )
+
+            if gen_clicked:
+                with st.spinner("Synthesizing 3 actionable coaching takeaways…"):
+                    st.session_state.coaching_recap = (
+                        st.session_state.agent.nlp.generate_coaching_recap(
+                            state=s,
+                            profile=active_profile,
+                            product_name=st.session_state.agent.product_name,
+                        )
+                    )
+
+            if st.session_state.coaching_recap:
+                st.markdown(st.session_state.coaching_recap)
+            else:
+                st.info(
+                    "Click **✨ Generate AI Coaching Recap** above after one or more negotiation turns "
+                    "to receive 3 tailored takeaways."
+                )
+
+
+def _is_live_webrtc_runtime() -> bool:
+    """Returns True in a live Streamlit server; False inside `st.testing.v1.AppTest` mock runtime."""
+    try:
+        from streamlit.runtime.runtime import Runtime
+
+        return Runtime.exists() and hasattr(Runtime.instance(), "_session_mgr")
+    except Exception:
+        return False
+
+
+def _is_streamlit_runtime() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+
+if __name__ == "__main__" or _is_streamlit_runtime():
+    render_app()

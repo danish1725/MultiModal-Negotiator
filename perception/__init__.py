@@ -1,0 +1,47 @@
+"""
+perception package
+------------------
+Algorithmic + Deep Learning computer vision pipeline for Project ADAPT.
+"""
+
+from perception.preprocess import (
+    TemporalEmotionSmoother,
+    _safe_vec,
+    apply_clahe_lab,
+    assess_frame_quality,
+    compute_lighting_quality,
+    crop_and_align_face,
+)
+from perception.vision_pipeline import (
+    DEFAULT_FACE_LANDMARKER_PATH,
+    FACE_LANDMARKER_URL,
+    VisionPerceptionPipeline,
+    VisionTelemetry,
+    classify_face_crop,
+    compute_attention_score,
+    compute_visual_confidence,
+    draw_hud,
+    ensure_face_landmarker_model,
+    load_vit_emotion_pipeline,
+    parse_head_pose_from_matrix,
+)
+
+__all__ = [
+    "DEFAULT_FACE_LANDMARKER_PATH",
+    "FACE_LANDMARKER_URL",
+    "TemporalEmotionSmoother",
+    "VisionPerceptionPipeline",
+    "VisionTelemetry",
+    "_safe_vec",
+    "apply_clahe_lab",
+    "assess_frame_quality",
+    "classify_face_crop",
+    "compute_attention_score",
+    "compute_lighting_quality",
+    "compute_visual_confidence",
+    "crop_and_align_face",
+    "draw_hud",
+    "ensure_face_landmarker_model",
+    "load_vit_emotion_pipeline",
+    "parse_head_pose_from_matrix",
+]
