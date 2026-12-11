@@ -7,6 +7,8 @@ pandas
 # Deep Learning & Vision/Text Transformers
 torch
 transformers
+mediapipe
+pillow
 
 # Web Application & Real-time WebRTC
 streamlit

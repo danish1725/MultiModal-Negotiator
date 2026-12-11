@@ -25,18 +25,14 @@ from transformers import pipeline as hf_pipeline
 
 from core import (
     ACTION_NAMES,
-    ANALYSIS_H,
-    ANALYSIS_W,
     DEFAULT_PROFILE_ID,
     EMOTION_COLORS,
-    EMOTION_EPS,
     EMOTION_NAMES,
     IDX_ANG,
     IDX_DIS,
     IDX_HAP,
     IDX_NEU,
     RLNegotiationAgent,
-    SKIP_FRAMES,
     WA_NEGATIVE_N,
     WA_NONSENSE_N,
     WA_PATIENCE_START,
@@ -47,6 +43,11 @@ from core import (
     get_profile,
     load_profiles,
     scrape_product_url,
+)
+from perception import (
+    VisionPerceptionPipeline,
+    _safe_vec,
+    load_vit_emotion_pipeline,
 )
 
 warnings.filterwarnings("ignore")
@@ -60,37 +61,29 @@ logger = logging.getLogger(__name__)
 @st.cache_resource
 def load_models():
     logger.info("[ADAPT] Loading Pretrained Vision Model...")
-    try:
-        vision_pipe = hf_pipeline(
-            "image-classification",
-            model="trpakov/vit-face-expression",
-            top_k=7,
-            device=-1,
-            local_files_only=True,
-        )
-    except Exception as exc:
-        logger.info("Local vision cache miss (%s); loading from hub...", exc)
-        vision_pipe = hf_pipeline(
-            "image-classification",
-            model="trpakov/vit-face-expression",
-            top_k=7,
-            device=-1,
-        )
+    vision_pipe = load_vit_emotion_pipeline()
 
     logger.info("[ADAPT] Loading Pretrained Text Model...")
+    text_model_id = "j-hartmann/emotion-english-distilroberta-base"
     try:
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        t_model = AutoModelForSequenceClassification.from_pretrained(
+            text_model_id, local_files_only=True
+        )
+        t_tok = AutoTokenizer.from_pretrained(text_model_id, local_files_only=True)
         text_pipe = hf_pipeline(
             "text-classification",
-            model="j-hartmann/emotion-english-distilroberta-base",
+            model=t_model,
+            tokenizer=t_tok,
             top_k=7,
             device=-1,
-            local_files_only=True,
         )
     except Exception as exc:
         logger.info("Local text cache miss (%s); loading from hub...", exc)
         text_pipe = hf_pipeline(
             "text-classification",
-            model="j-hartmann/emotion-english-distilroberta-base",
+            model=text_model_id,
             top_k=7,
             device=-1,
         )
@@ -106,44 +99,13 @@ def load_rl_model():
 
 
 # ==============================================================================
-# PERCEPTION HELPERS (Stage 1 inline; moves to perception/ in Stage 2)
+# MULTIMODAL TEXT & BLUFF HELPERS
 # ==============================================================================
-def _safe_vec(v) -> np.ndarray:
-    arr = np.nan_to_num(np.array(v, dtype="float32"), nan=EMOTION_EPS)
-    arr = np.maximum(arr, EMOTION_EPS)
-    total = arr.sum()
-    return arr / total if total > 0 else np.array(_NEUTRAL_VEC, dtype="float32")
-
-
-def face_emotion_from_frame(bgr: np.ndarray, vision_pipe) -> np.ndarray:
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    pil_img = Image.fromarray(rgb)
-    results = vision_pipe(pil_img)
-    vec = np.full(7, EMOTION_EPS, dtype="float32")
-    mapping = {
-        "anger": 0,
-        "angry": 0,
-        "disgust": 1,
-        "fear": 2,
-        "joy": 3,
-        "happy": 3,
-        "neutral": 4,
-        "sadness": 5,
-        "sad": 5,
-        "surprise": 6,
-    }
-    for r in results:
-        label = r["label"].lower()
-        if label in mapping:
-            vec[mapping[label]] = float(r["score"])
-    return _safe_vec(vec)
-
-
 def text_emotion_from_message(text: str, text_pipe) -> np.ndarray:
     if not text:
         return _safe_vec(_NEUTRAL_VEC)
     results = text_pipe(text[:512])[0]
-    vec = np.full(7, EMOTION_EPS, dtype="float32")
+    vec = np.full(7, 0.004, dtype="float32")
     mapping = {
         "anger": 0,
         "disgust": 1,
@@ -168,7 +130,7 @@ def compute_bluff_score(face_vec: np.ndarray, text_vec: np.ndarray) -> float:
 
 
 # ==============================================================================
-# WEBRTC CAMERA
+# WEBRTC CAMERA (Backed by perception.VisionPerceptionPipeline)
 # ==============================================================================
 RTC_CONFIGURATION = RTCConfiguration(
     {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
@@ -181,74 +143,24 @@ class EmotionAnalyzer(VideoProcessorBase):
         self.lock = threading.Lock()
         self.latest_emotions = _safe_vec(_NEUTRAL_VEC)
         self.dominant_emotion = "Neutral"
-        self.raw_frame = None
-        self._frame_q = queue.Queue(maxsize=1)
-        self._frame_count = 0
-        self._stop = threading.Event()
-        self._vm, _ = load_models()
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
-
-    def _worker(self):
-        while not self._stop.is_set():
-            try:
-                bgr = self._frame_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                vec = face_emotion_from_frame(bgr, self._vm)
-                dom = EMOTION_NAMES[int(np.argmax(vec))]
-                with self.lock:
-                    self.latest_emotions = vec
-                    self.dominant_emotion = dom
-                    self.raw_frame = bgr.copy()
-            except Exception as exc:
-                logger.debug("Vision inference skipped frame: %s", exc)
-
-            time.sleep(0.25)
+        self.visual_confidence = 0.0
+        vm_pipe, _ = load_models()
+        self._pipeline = VisionPerceptionPipeline(vision_pipe=vm_pipe)
 
     def recv(self, frame):
         img = frame.to_ndarray(format="bgr24")
         img = cv2.flip(img, 1)
-
-        self._frame_count += 1
-        if self._frame_count % SKIP_FRAMES == 0:
-            small = cv2.resize(img, (ANALYSIS_W, ANALYSIS_H), interpolation=cv2.INTER_AREA)
-            if not self._frame_q.empty():
-                try:
-                    self._frame_q.get_nowait()
-                except queue.Empty:
-                    logger.debug("Frame queue already drained.")
-            try:
-                self._frame_q.put_nowait(small)
-            except queue.Full:
-                logger.debug("Frame queue full; dropping frame.")
-
-        with self.lock:
-            dom = self.dominant_emotion
-
-        c_map = {
-            "Happy": (0, 200, 0),
-            "Angry": (0, 0, 220),
-            "Disgust": (128, 0, 128),
-            "Fear": (0, 128, 220),
-            "Sad": (200, 100, 0),
-            "Surprise": (0, 180, 220),
-            "Neutral": (180, 180, 180),
-        }
-        cv2.putText(
-            img,
-            f"LIVE: {dom.upper()}",
-            (18, 48),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.9,
-            c_map.get(dom, (255, 255, 255)),
-            2,
+        annotated, telemetry = self._pipeline.process_frame(
+            img, draw_overlay=True, sync_vit=False
         )
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
+        with self.lock:
+            self.latest_emotions = telemetry.emotion_vec.copy()
+            self.dominant_emotion = telemetry.dominant_emotion
+            self.visual_confidence = telemetry.confidence
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     def stop(self):
-        self._stop.set()
+        self._pipeline.close()
 
 
 # ==============================================================================
