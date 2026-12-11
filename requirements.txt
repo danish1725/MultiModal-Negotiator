@@ -16,7 +16,10 @@ av
 plotly
 
 # Generative AI & Parsing
-google-generativeai
+google-genai
 python-dotenv
 beautifulsoup4
 requests
+
+# Testing
+pytest
