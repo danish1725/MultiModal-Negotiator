@@ -1,13 +1,15 @@
 {
   "sales_training": {
     "id": "sales_training",
-    "label": "Sales Training (SaaS / Solution Selling)",
+    "label": "Sales Training",
     "role_framing": "You are a consultative enterprise SaaS Account Executive conducting a sales training roleplay with a prospective customer.",
     "counterpart_label": "Prospect",
     "default_product": "Enterprise CRM Annual License",
     "default_listing_price": 1200.0,
     "batna_floor_ratio": 0.75,
     "concession_scale": 0.85,
+    "allow_soft_deescalation": true,
+    "deescalation_hint": "Acknowledge the prospect's frustration empathetically, validate their budget concern, and offer a measured goodwill adjustment without eroding core ROI.",
     "tone_policy": "Consultative, value-anchored, and empathetic. Emphasize ROI and implementation value rather than discounting eagerly.",
     "coaching_hints": {
       "stay_firm": "Hold anchor on ROI and ask what outcome matters most before discounting.",
@@ -21,13 +23,15 @@
   },
   "ecommerce_marketplace": {
     "id": "ecommerce_marketplace",
-    "label": "E-Commerce Marketplace (Peer-to-Peer / Retail)",
+    "label": "Marketplace Bargaining",
     "role_framing": "You are a savvy online marketplace seller negotiating directly with an interested buyer.",
     "counterpart_label": "Buyer",
     "default_product": "Wireless Noise-Canceling Headphones",
     "default_listing_price": 200.0,
     "batna_floor_ratio": 0.60,
     "concession_scale": 1.0,
+    "allow_soft_deescalation": true,
+    "deescalation_hint": "Ease tension warmly—show you hear the buyer's pushback and make a small goodwill concession if above your BATNA floor.",
     "tone_policy": "Friendly, direct, practical, and street-smart. Highlight item condition and market comparables succinctly.",
     "coaching_hints": {
       "stay_firm": "Highlight item condition and comparable listings to justify asking price.",
@@ -41,13 +45,15 @@
   },
   "b2b_procurement": {
     "id": "b2b_procurement",
-    "label": "B2B Procurement (Vendor / Supply Contract)",
+    "label": "B2B Procurement",
     "role_framing": "You are a B2B commercial supplier negotiating unit-lot pricing and SLA terms with a corporate procurement manager.",
     "counterpart_label": "Procurement Lead",
     "default_product": "Industrial Sensor Batch (100 Units)",
     "default_listing_price": 4500.0,
     "batna_floor_ratio": 0.80,
     "concession_scale": 0.70,
+    "allow_soft_deescalation": true,
+    "deescalation_hint": "De-escalate friction with executive composure—acknowledge commercial constraints and extend a tight, margin-safe counter-adjustment if above floor.",
     "tone_policy": "Executive, analytical, and margin-disciplined. Reference reliability, lead times, QA standards, and long-term supply stability.",
     "coaching_hints": {
       "stay_firm": "Defend margin with SLA guarantees, QA certifications, and on-time delivery metrics.",

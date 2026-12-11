@@ -26,6 +26,12 @@ from core.constants import (
     WA_REPEAT_N,
     WA_STALL_N,
 )
+from core.fusion import (
+    VISION_CONFIDENCE_FLOOR,
+    compute_event_delta,
+    compute_incongruence_score,
+    fuse_affect,
+)
 from core.nlg import NLPEngine, classify_intent, extract_price
 
 logger = logging.getLogger(__name__)
@@ -138,6 +144,9 @@ class RLNegotiationAgent:
             "fused_emotion_history": [],
             "bluff_history": [],
             "actions": [],
+            "timeline_events": [],
+            "vision_confidence_history": [],
+            "turn_buyer_offers": [],
         }
 
     def _get_observation(self, emotion_vec: np.ndarray, bluff_prob: float) -> np.ndarray:
@@ -247,11 +256,15 @@ class RLNegotiationAgent:
         fused_vec: np.ndarray,
         bluff_score: float,
         walkaway_reason: Optional[str],
+        deescalation_note: Optional[str] = None,
+        active_modality: str = "multimodal",
     ) -> str:
         s = self.state
         action_name = ACTION_NAMES.get(action, "stay_firm")
         dom_mood = EMOTION_NAMES[int(np.argmax(fused_vec))]
         offer_txt = f"${buyer_offered:.0f}" if buyer_offered is not None else "no explicit price"
+        deesc_suffix = f" [{deescalation_note}]" if deescalation_note else ""
+        mod_tag = "text-only" if active_modality == "text_only_fallback" else "multimodal"
 
         if action == 4:
             return (
@@ -264,7 +277,7 @@ class RLNegotiationAgent:
         if action == 5:
             return (
                 f"Called bluff / defended value at ${sp_after:.2f} ({policy_source}): "
-                f"bluff score {bluff_score:.0%} with {dom_mood.lower()} fused mood on {offer_txt}."
+                f"incongruence {bluff_score:.0%} with {dom_mood.lower()} {mod_tag} mood on {offer_txt}.{deesc_suffix}"
             )
         if action in (1, 2, 3):
             drop = sp_before - sp_after
@@ -276,13 +289,13 @@ class RLNegotiationAgent:
             return (
                 f"Selected {action_name} (${sp_before:.2f} -> ${sp_after:.2f}, {policy_source}) "
                 f"under '{self.profile['label']}' concession scale ({self.profile.get('concession_scale', 1.0)}x) "
-                f"in response to {offer_txt} ({dom_mood.lower()} mood).{floor_note}"
+                f"in response to {offer_txt} ({dom_mood.lower()} {mod_tag} mood).{floor_note}{deesc_suffix}"
             )
 
         note_s = f" [{guardrail_note}]" if guardrail_note else ""
         return (
             f"Held firm at ${sp_after:.2f} ({policy_source}) facing {offer_txt} "
-            f"(fused mood: {dom_mood.lower()}, bluff: {bluff_score:.0%}).{note_s}"
+            f"({mod_tag} mood: {dom_mood.lower()}, incongruence: {bluff_score:.0%}).{note_s}{deesc_suffix}"
         )
 
     def process_message(
@@ -290,11 +303,51 @@ class RLNegotiationAgent:
         user_message: str,
         face_vec: np.ndarray,
         fused_vec: np.ndarray,
-        bluff_score: float,
+        bluff_score: float = 0.0,
+        vision_confidence: float = 1.0,
+        privacy_mode: bool = False,
+        text_vec: Optional[np.ndarray] = None,
     ) -> dict:
         s = self.state
         face_arr = np.asarray(face_vec, dtype="float32")
-        fused_arr = np.asarray(fused_vec, dtype="float32")
+        vc = float(np.clip(vision_confidence, 0.0, 1.0))
+
+        # Uncertainty-aware multimodal fusion & confidence-scaled incongruence
+        if text_vec is not None:
+            fusion = fuse_affect(
+                face_arr, text_vec, vision_confidence=vc, privacy_mode=privacy_mode
+            )
+            fused_arr = fusion["fused_vec"]
+            w_vis, w_text = fusion["w_vis"], fusion["w_text"]
+            active_modality = fusion["active_modality"]
+            effective_bluff = compute_incongruence_score(
+                face_arr, text_vec, vision_confidence=vc, privacy_mode=privacy_mode
+            )
+        elif privacy_mode or vc < VISION_CONFIDENCE_FLOOR:
+            fusion = fuse_affect(
+                face_arr, fused_vec, vision_confidence=vc, privacy_mode=privacy_mode
+            )
+            fused_arr = fusion["fused_vec"]
+            w_vis, w_text = fusion["w_vis"], fusion["w_text"]
+            active_modality = fusion["active_modality"]
+            effective_bluff = (
+                0.0
+                if (privacy_mode or vc <= 0.0)
+                else float(
+                    np.clip(
+                        bluff_score
+                        * (((vc / VISION_CONFIDENCE_FLOOR) ** 2) * VISION_CONFIDENCE_FLOOR),
+                        0.0,
+                        1.0,
+                    )
+                )
+            )
+        else:
+            fused_arr = np.asarray(fused_vec, dtype="float32")
+            w_vis = float(0.65 * vc)
+            w_text = float(1.0 - w_vis)
+            active_modality = "multimodal"
+            effective_bluff = float(np.clip(bluff_score * vc, 0.0, 1.0))
 
         if s["negotiation_over"]:
             terminal_action = "accept_deal" if s.get("deal_made") else "walk_away"
@@ -306,7 +359,11 @@ class RLNegotiationAgent:
                 "agreed_price": s["seller_price"] if s.get("deal_made") else None,
                 "face_vec": face_arr.tolist(),
                 "fused_vec": fused_arr.tolist(),
-                "bluff_score": float(bluff_score),
+                "bluff_score": effective_bluff,
+                "w_vis": w_vis,
+                "w_text": w_text,
+                "active_modality": active_modality,
+                "latest_event": s["timeline_events"][-1] if s["timeline_events"] else None,
                 "walkaway": not s.get("deal_made"),
                 "deal_made": s.get("deal_made", False),
                 "reason": s["walkaway_reason"],
@@ -314,13 +371,32 @@ class RLNegotiationAgent:
                 "is_bluff": False,
             }
 
+        prev_fused = (
+            np.asarray(s["fused_emotion_history"][-1], dtype="float32")
+            if s["fused_emotion_history"]
+            else None
+        )
+        prev_action = s["actions"][-1] if s["actions"] else None
+        prev_offer = s["last_buyer_price"]
+
         s["turn"] += 1
         s["face_emotion_history"].append(face_arr.tolist())
         s["fused_emotion_history"].append(fused_arr.tolist())
-        s["bluff_history"].append(float(bluff_score))
+        s["bluff_history"].append(effective_bluff)
+        s["vision_confidence_history"].append(0.0 if privacy_mode else vc)
 
         intent = classify_intent(user_message, client=self.nlp.client, model=self.nlp.model)
         buyer_offered = extract_price(user_message)
+        s["turn_buyer_offers"].append(buyer_offered)
+
+        event_record = compute_event_delta(
+            prev_affect_vec=prev_fused,
+            curr_affect_vec=fused_arr,
+            last_offer=prev_offer if prev_offer is not None else buyer_offered,
+            last_action=prev_action,
+            turn=s["turn"],
+        )
+        s["timeline_events"].append(event_record)
 
         if buyer_offered is not None:
             s["offer_history"].append(buyer_offered)
@@ -330,15 +406,16 @@ class RLNegotiationAgent:
         else:
             if s["buyer_price"] is None:
                 s["buyer_price"] = s["listing_price"] * 0.55
-            if intent in ("general", "reject") and bluff_score < 0.2:
+            if intent in ("general", "reject") and effective_bluff < 0.2:
                 s["nonsense_streak"] += 1
             else:
                 s["nonsense_streak"] = 0
 
-        # Update emotion and stall streaks
+        # Use fused affect when camera is suppressed, else facial affect
+        streak_vec = fused_arr if active_modality == "text_only_fallback" else face_arr
         s["negative_streak"] = (
             s["negative_streak"] + 1
-            if (face_arr[IDX_ANG] + face_arr[IDX_DIS]) > 0.35
+            if (streak_vec[IDX_ANG] + streak_vec[IDX_DIS]) > 0.35
             else 0
         )
         if (
@@ -356,10 +433,10 @@ class RLNegotiationAgent:
             s["patience"] -= 2
         elif gap > 0.10:
             s["patience"] -= 1
-        if face_arr[IDX_HAP] > 0.35 and gap < 0.12:
+        if streak_vec[IDX_HAP] > 0.35 and gap < 0.12:
             s["patience"] = min(s["patience"] + 1, WA_PATIENCE_START)
 
-        should_walk, reason = self._check_walkaway(buyer_offered, face_arr)
+        should_walk, reason = self._check_walkaway(buyer_offered, streak_vec)
 
         # Strategy Selection
         deal_reached = False
@@ -381,7 +458,7 @@ class RLNegotiationAgent:
             policy_source = "walk-away guardrail"
         elif self.rl_model is not None:
             policy_source = "PPO RL policy"
-            obs = self._get_observation(fused_arr, bluff_score)
+            obs = self._get_observation(fused_arr, effective_bluff)
             action = int(self.rl_model.predict(obs, deterministic=True)[0])
 
             if action == 4:
@@ -404,8 +481,9 @@ class RLNegotiationAgent:
                 deal_reached = False
                 guardrail_note = "Held anchor on non-offer turn"
 
-            if s["turn"] <= 2 and action in (1, 2, 4) and not deal_reached:
+            if s["turn"] <= 2 and action in (1, 2, 4):
                 action = 0
+                deal_reached = False
                 guardrail_note = "Early-turn anchor protection"
 
             if action == 6:
@@ -414,7 +492,9 @@ class RLNegotiationAgent:
                 s["walkaway_reason"] = reason
         else:
             policy_source = "heuristic fallback"
-            action = self._fallback_action(face_arr, fused_arr, bluff_score, intent, gap)
+            action = self._fallback_action(
+                streak_vec, fused_arr, effective_bluff, intent, gap
+            )
             if action == 4:
                 if (
                     s["last_buyer_price"] is None
@@ -425,6 +505,31 @@ class RLNegotiationAgent:
                     guardrail_note = "BATNA floor blocked sub-floor acceptance"
                 else:
                     deal_reached = True
+
+        # Event-aligned frustration-spike soft de-escalation (strictly respecting BATNA)
+        deescalation_hint = ""
+        deescalation_note = None
+        if (
+            event_record["frustration_spike"]
+            and bool(self.profile.get("allow_soft_deescalation", True))
+            and not s["negotiation_over"]
+            and action not in (4, 6)
+        ):
+            deescalation_hint = self.profile.get(
+                "deescalation_hint",
+                "Acknowledge frustration empathetically and soften tone without breaching BATNA.",
+            )
+            if action in (0, 5) and s["seller_price"] > s["min_acceptable"]:
+                action = 3  # Gentle BATNA-clamped counter_offer micro-concession
+                deescalation_note = (
+                    f"Frustration spike ({event_record['neg_delta']:+.2f} neg affect after "
+                    f"{event_record['trigger_action']}): applied soft de-escalation above BATNA"
+                )
+            else:
+                deescalation_note = (
+                    f"Frustration spike ({event_record['neg_delta']:+.2f} neg affect after "
+                    f"{event_record['trigger_action']}): applied empathetic de-escalation tone"
+                )
 
         sp_before = s["seller_price"]
         sp = sp_before
@@ -466,11 +571,18 @@ class RLNegotiationAgent:
             sp_before=sp_before,
             sp_after=sp,
             fused_vec=fused_arr,
-            bluff_score=bluff_score,
+            bluff_score=effective_bluff,
             walkaway_reason=reason,
+            deescalation_note=deescalation_note,
+            active_modality=active_modality,
         )
         action_name = ACTION_NAMES.get(action, "stay_firm")
-        coaching_hint = (self.profile.get("coaching_hints") or {}).get(action_name, "")
+        base_coaching = (self.profile.get("coaching_hints") or {}).get(action_name, "")
+        coaching_hint = (
+            f"{deescalation_hint} ({base_coaching})"
+            if (deescalation_hint and base_coaching)
+            else (deescalation_hint or base_coaching)
+        )
 
         response = self.nlp.generate(
             action,
@@ -487,6 +599,8 @@ class RLNegotiationAgent:
                 "description": self.product_info.get("description", ""),
                 "profile": self.profile,
                 "decision_rationale": decision_rationale,
+                "active_modality": active_modality,
+                "deescalation_hint": deescalation_hint,
             },
         )
         s["actions"].append(action)
@@ -499,10 +613,57 @@ class RLNegotiationAgent:
             "agreed_price": sp if s.get("deal_made") else None,
             "face_vec": face_arr.tolist(),
             "fused_vec": fused_arr.tolist(),
-            "bluff_score": float(bluff_score),
+            "bluff_score": effective_bluff,
+            "w_vis": w_vis,
+            "w_text": w_text,
+            "active_modality": active_modality,
+            "latest_event": event_record,
             "walkaway": action == 6,
             "deal_made": s.get("deal_made", False),
             "reason": reason if action == 6 else None,
             "patience": s["patience"],
-            "is_bluff": action == 5 and bluff_score > 0.45,
+            "is_bluff": action == 5 and effective_bluff > 0.45,
         }
+
+
+def compute_session_scorecard(state: dict) -> dict:
+    """Computes structured KPIs for the Post-Session Coaching & Timeline dashboard."""
+    turns = int(state.get("turn", 0))
+    if state.get("deal_made"):
+        deal_status = "Deal Closed"
+    elif state.get("negotiation_over"):
+        deal_status = "Walked Away"
+    elif turns > 0:
+        deal_status = "In Progress"
+    else:
+        deal_status = "Not Started"
+
+    lp = float(state.get("listing_price", 0.0))
+    ma = float(state.get("min_acceptable", 0.0))
+    fp = float(state.get("seller_price", lp))
+    margin_above_batna = fp - ma
+    negotiable_band = max(lp - ma, 1e-8)
+    batna_retention_pct = float(np.clip((margin_above_batna / negotiable_band) * 100.0, 0.0, 100.0))
+    discount_pct = float(np.clip(((lp - fp) / max(lp, 1e-8)) * 100.0, 0.0, 100.0))
+
+    vc_hist = state.get("vision_confidence_history") or []
+    avg_vc = float(np.mean(vc_hist)) if vc_hist else 0.0
+
+    events = state.get("timeline_events") or []
+    frustration_spikes = sum(1 for ev in events if ev.get("frustration_spike"))
+    bluff_alerts = sum(1 for b in (state.get("bluff_history") or []) if float(b) > 0.45)
+
+    return {
+        "turns": turns,
+        "deal_status": deal_status,
+        "listing_price": lp,
+        "min_acceptable": ma,
+        "final_price": fp,
+        "margin_above_batna": margin_above_batna,
+        "batna_retention_pct": batna_retention_pct,
+        "discount_pct": discount_pct,
+        "total_concessions": int(state.get("total_concessions_made", 0)),
+        "avg_visual_confidence": avg_vc,
+        "frustration_spikes": frustration_spikes,
+        "bluff_alerts": bluff_alerts,
+    }

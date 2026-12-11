@@ -17,7 +17,7 @@ if WORKSPACE_DIR not in sys.path:
 
 from core.constants import ACTION_NAMES, _NEUTRAL_VEC
 from core.nlg import NLPEngine
-from core.strategy import RLNegotiationAgent, load_profiles
+from core.strategy import RLNegotiationAgent, compute_session_scorecard, load_profiles
 
 PHASE2_BRAIN_PATH = os.path.join(WORKSPACE_DIR, "phase2_brain.zip")
 EXPECTED_PROFILES = ("sales_training", "ecommerce_marketplace", "b2b_procurement")
@@ -143,3 +143,39 @@ def test_deal_closing_offer_sets_deal_made_cleanly(rl_model, offline_nlp, profil
     assert agent.state["negotiation_over"] is True
     assert agent.state["seller_price"] >= agent.state["min_acceptable"]
     assert "Accepted deal" in res["decision_rationale"]
+
+
+def test_session_scorecard_and_coaching_recap(rl_model, offline_nlp):
+    agent = RLNegotiationAgent(
+        rl_model=rl_model,
+        profile_id="b2b_procurement",
+        nlp_engine=offline_nlp,
+    )
+    neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+    agent.process_message(
+        "We can offer $4100",
+        neutral,
+        neutral,
+        vision_confidence=0.80,
+        privacy_mode=False,
+    )
+    agent.process_message(
+        "Agreed, we will pay $4500",
+        neutral,
+        neutral,
+        vision_confidence=0.90,
+        privacy_mode=False,
+    )
+
+    scorecard = compute_session_scorecard(agent.state)
+    assert scorecard["deal_status"] == "Deal Closed"
+    assert scorecard["turns"] == 2
+    assert scorecard["avg_visual_confidence"] == pytest.approx(0.85)
+    assert scorecard["final_price"] >= scorecard["min_acceptable"]
+
+    recap = offline_nlp.generate_coaching_recap(
+        state=agent.state,
+        profile=agent.profile,
+        product_name=agent.product_name,
+    )
+    assert "1." in recap and "2." in recap and "3." in recap
