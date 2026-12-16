@@ -17,7 +17,27 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from core.constants import EMOTION_EPS, NUM_EMOTIONS, _NEUTRAL_VEC
+from core.constants import ANALYSIS_W, EMOTION_EPS, NUM_EMOTIONS, _NEUTRAL_VEC
+
+
+def downscale_for_analysis(
+    bgr_frame: np.ndarray,
+    max_width: int = ANALYSIS_W,
+) -> Tuple[np.ndarray, float]:
+    """
+    Downscales `bgr_frame` proportionally so width <= `max_width` (default 320px)
+    for lightweight CPU quality scoring, CLAHE, and MediaPipe inference.
+    Returns `(downscaled_bgr, scale_factor)`.
+    """
+    if bgr_frame is None or bgr_frame.size == 0:
+        raise ValueError("downscale_for_analysis requires a non-empty BGR frame.")
+    h, w = bgr_frame.shape[:2]
+    if max_width <= 0 or w <= max_width:
+        return bgr_frame, 1.0
+    scale = float(max_width) / float(w)
+    new_h = max(1, int(round(h * scale)))
+    resized = cv2.resize(bgr_frame, (int(max_width), new_h), interpolation=cv2.INTER_AREA)
+    return resized, scale
 
 
 def _safe_vec(v) -> np.ndarray:
@@ -128,6 +148,7 @@ def crop_and_align_face(
     padding: float = 0.15,
     roll_deg: Optional[float] = None,
     target_size: Optional[Tuple[int, int]] = (224, 224),
+    normalize_clahe: bool = False,
 ) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
     """
     Computes a 15%-padded face bounding box from landmarks or explicit bbox,
@@ -187,6 +208,8 @@ def crop_and_align_face(
         )
 
     crop_bgr = working[y1:y2, x1:x2]
+    if normalize_clahe and crop_bgr.size > 0:
+        crop_bgr = apply_clahe_lab(crop_bgr)
     crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
     pil_crop = Image.fromarray(crop_rgb)
     if target_size is not None:

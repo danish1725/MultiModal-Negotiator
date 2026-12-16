@@ -18,18 +18,21 @@ import cv2
 import numpy as np
 from PIL import Image
 import pytest
+import requests
 
 WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
 from core.constants import IDX_ANG, IDX_HAP, IDX_NEU, _NEUTRAL_VEC
+from core.fusion import fuse_affect
 from perception.preprocess import (
     TemporalEmotionSmoother,
     _safe_vec,
     apply_clahe_lab,
     compute_lighting_quality,
     crop_and_align_face,
+    downscale_for_analysis,
 )
 from perception.vision_pipeline import (
     VisionPerceptionPipeline,
@@ -205,5 +208,256 @@ def test_zero_face_fallback_returns_neutral_and_zero_confidence():
             telemetry.emotion_vec, _safe_vec(_NEUTRAL_VEC), atol=1e-5
         )
         assert called["count"] == 0, "ViT must not run when no face crop exists"
+    finally:
+        pipeline.close()
+
+
+def _build_well_lit_test_frame(width: int = 640, height: int = 480) -> np.ndarray:
+    grid = ((np.indices((height, width)).sum(axis=0) // 16) % 2).astype(np.uint8)
+    gray = np.where(grid == 1, 160, 105).astype(np.uint8)
+    return cv2.merge([gray, gray, gray])
+
+
+def _build_fake_face_detection_result():
+    @dataclass
+    class _FakeDetectionResult:
+        face_landmarks: list
+        facial_transformation_matrixes: list
+
+    # 478 normalized landmarks centered in [0.32..0.68] with frontal pose matrix
+    lms = [
+        _MockLandmark(0.32 + 0.36 * ((i % 20) / 19.0), 0.28 + 0.44 * ((i % 24) / 23.0))
+        for i in range(478)
+    ]
+    lms[33] = _MockLandmark(0.42, 0.42)
+    lms[263] = _MockLandmark(0.58, 0.42)
+    lms[1] = _MockLandmark(0.50, 0.50)
+    frontal_mat = _euler_to_matrix4x4(4.0, -3.0, 1.0)
+    return _FakeDetectionResult(
+        face_landmarks=[lms],
+        facial_transformation_matrixes=[frontal_mat],
+    )
+
+
+class _MockHTTPResponse:
+    def __init__(self, status_code: int = 200, json_data=None):
+        self.status_code = status_code
+        self._json_data = json_data
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    def json(self):
+        if isinstance(self._json_data, Exception):
+            raise self._json_data
+        return self._json_data
+
+
+def test_remote_vit_success_updates_smoother_and_skips_local_model(monkeypatch):
+    import perception.vision_pipeline as vp
+    import time
+
+    calls = {"health": 0, "predict": 0, "uploaded_bytes": b"", "mime": ""}
+
+    class _MockSession:
+        def get(self, url, timeout=None):
+            assert url == "https://colab-vit.example.com/health"
+            assert timeout == 2.0
+            calls["health"] += 1
+            return _MockHTTPResponse(200, {"status": "ok"})
+
+        def post(self, url, files=None, timeout=None):
+            assert url == "https://colab-vit.example.com/predict"
+            assert timeout == pytest.approx(1.5)
+            assert files is not None and "image" in files
+            fname, img_bytes, mime = files["image"]
+            assert fname.endswith((".jpg", ".png"))
+            assert len(img_bytes) > 200
+            calls["predict"] += 1
+            calls["uploaded_bytes"] = img_bytes
+            calls["mime"] = mime
+            return _MockHTTPResponse(
+                200,
+                {"probs": [0.01, 0.01, 0.01, 0.91, 0.04, 0.01, 0.01]},
+            )
+
+        def close(self):
+            pass
+
+    def _forbid_local_vit():
+        raise AssertionError("Local PyTorch ViT must not load when VIT_ENDPOINT_URL is set")
+
+    monkeypatch.setattr(vp.requests, "Session", _MockSession)
+    monkeypatch.setattr(vp, "load_vit_emotion_pipeline", _forbid_local_vit)
+
+    pipeline = VisionPerceptionPipeline(
+        vit_endpoint_url="https://colab-vit.example.com/",
+        vit_request_timeout=1.5,
+        vit_min_interval_sec=0.01,
+        enable_background_vit=True,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_detect_landmarks",
+        lambda _mp_img, use_video_mode=True: _build_fake_face_detection_result(),
+    )
+    try:
+        assert pipeline.remote_mode is True
+        assert pipeline.remote_online is True
+        assert pipeline.vision_pipe is None
+        assert calls["health"] == 1
+
+        frame = _build_well_lit_test_frame(640, 480)
+        small, scale = downscale_for_analysis(frame, max_width=320)
+        assert small.shape == (240, 320, 3)
+        assert scale == pytest.approx(0.5)
+
+        # Push frame into background ADAPT-ViT-Worker (`sync_vit=False`)
+        pipeline.process_frame(frame, draw_overlay=True, sync_vit=False)
+        deadline = time.monotonic() + 1.5
+        while calls["predict"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        assert calls["predict"] >= 1
+        assert calls["mime"] == "image/jpeg"
+        assert calls["uploaded_bytes"][:2] == b"\xff\xd8"
+
+        _, tel = pipeline.process_frame(frame, draw_overlay=True, sync_vit=False)
+        assert tel.remote_mode is True
+        assert tel.remote_online is True
+        assert tel.face_detected is True
+        assert tel.confidence > 0.5
+        assert tel.dominant_emotion == "Happy"
+        assert float(tel.emotion_vec[IDX_HAP]) > 0.85
+    finally:
+        pipeline.close()
+
+
+def test_remote_vit_timeout_and_502_degrade_gracefully_and_clamp_confidence(monkeypatch):
+    import perception.vision_pipeline as vp
+
+    outcomes = iter(
+        [
+            # 1) Initial valid response -> Happy
+            _MockHTTPResponse(200, {"probs": [0.01, 0.01, 0.01, 0.90, 0.05, 0.01, 0.01]}),
+            # 2) Failure #1: Timeout
+            requests.Timeout("Colab T4 request timed out"),
+            # 3) Failure #2: HTTP 502 Bad Gateway
+            _MockHTTPResponse(502, {"detail": "Bad Gateway"}),
+            # 4) Failure #3: Malformed JSON -> hits VIT_MAX_CONSECUTIVE_FAILURES=3
+            _MockHTTPResponse(200, {"unexpected": [1, 2]}),
+            # 5) Recovery response -> resets failures & restores online confidence
+            _MockHTTPResponse(200, {"probs": [0.01, 0.01, 0.01, 0.88, 0.07, 0.01, 0.01]}),
+        ]
+    )
+
+    class _SequenceSession:
+        def get(self, url, timeout=None):
+            return _MockHTTPResponse(200, {"status": "ok"})
+
+        def post(self, url, files=None, timeout=None):
+            nxt = next(outcomes)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vp.requests, "Session", _SequenceSession)
+
+    pipeline = VisionPerceptionPipeline(
+        vit_endpoint_url="https://colab-vit.example.com",
+        vit_max_consecutive_failures=3,
+        enable_background_vit=False,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_detect_landmarks",
+        lambda _mp_img, use_video_mode=False: _build_fake_face_detection_result(),
+    )
+    try:
+        frame = _build_well_lit_test_frame(640, 480)
+
+        # Frame 1: Valid response
+        _, tel_ok = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert tel_ok.remote_online is True
+        assert pipeline.consecutive_failures == 0
+        assert tel_ok.confidence > 0.5
+        preserved_vec = tel_ok.emotion_vec.copy()
+        assert tel_ok.dominant_emotion == "Happy"
+
+        # Failure 1 (Timeout): smoothed vector preserved, still online (< 3 failures)
+        _, tel_f1 = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert pipeline.consecutive_failures == 1
+        assert tel_f1.remote_online is True
+        assert tel_f1.confidence > 0.5
+        assert np.allclose(tel_f1.emotion_vec, preserved_vec, atol=1e-6)
+
+        # Failure 2 (HTTP 502): smoothed vector preserved, still online (< 3 failures)
+        _, tel_f2 = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert pipeline.consecutive_failures == 2
+        assert tel_f2.remote_online is True
+        assert np.allclose(tel_f2.emotion_vec, preserved_vec, atol=1e-6)
+
+        # Failure 3 (Malformed JSON): hits threshold 3 -> remote_online=False & confidence clamped to 0.0
+        _, tel_f3 = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert pipeline.consecutive_failures == 3
+        assert pipeline.remote_online is False
+        assert tel_f3.remote_mode is True
+        assert tel_f3.remote_online is False
+        assert tel_f3.face_detected is True
+        assert tel_f3.confidence == 0.0
+        assert np.allclose(tel_f3.emotion_vec, preserved_vec, atol=1e-6)
+
+        # Verify downstream fusion automatically enters text_only_fallback without core/ edits
+        fused = fuse_affect(
+            tel_f3.emotion_vec,
+            _safe_vec(_NEUTRAL_VEC),
+            vision_confidence=tel_f3.confidence,
+        )
+        assert fused["w_vis"] == 0.0
+        assert fused["active_modality"] == "text_only_fallback"
+
+        # Frame 5: Recovery HTTP 200 immediately restores online status & confidence
+        _, tel_rec = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert pipeline.consecutive_failures == 0
+        assert tel_rec.remote_online is True
+        assert tel_rec.confidence > 0.5
+    finally:
+        pipeline.close()
+
+
+def test_blank_vit_endpoint_url_stays_in_local_mode(monkeypatch):
+    monkeypatch.setenv("VIT_ENDPOINT_URL", "   ")
+    local_calls = {"count": 0}
+
+    def _local_stub(pil_img):
+        assert isinstance(pil_img, Image.Image)
+        local_calls["count"] += 1
+        return [{"label": "happy", "score": 0.94}, {"label": "neutral", "score": 0.06}]
+
+    pipeline = VisionPerceptionPipeline(
+        vision_pipe=_local_stub,
+        vit_endpoint_url="",
+        enable_background_vit=False,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_detect_landmarks",
+        lambda _mp_img, use_video_mode=False: _build_fake_face_detection_result(),
+    )
+    try:
+        assert pipeline.remote_mode is False
+        assert pipeline.remote_online is False
+
+        frame = _build_well_lit_test_frame(640, 480)
+        _, tel = pipeline.process_frame(frame, draw_overlay=False, sync_vit=True)
+        assert local_calls["count"] == 1
+        assert tel.remote_mode is False
+        assert tel.remote_online is False
+        assert tel.confidence > 0.5
+        assert tel.dominant_emotion == "Happy"
     finally:
         pipeline.close()

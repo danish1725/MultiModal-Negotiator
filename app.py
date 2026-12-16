@@ -37,6 +37,7 @@ from core import (
     IDX_SUR,
     MeetingCoPilot,
     RLNegotiationAgent,
+    VIT_ENDPOINT_URL,
     WA_NEGATIVE_N,
     WA_NONSENSE_N,
     WA_PATIENCE_START,
@@ -86,8 +87,16 @@ RTC_CONFIGURATION = RTCConfiguration(
 # ==============================================================================
 @st.cache_resource
 def load_models():
-    logger.info("[ADAPT] Loading Pretrained Vision Model...")
-    vision_pipe = load_vit_emotion_pipeline()
+    remote_vit_url = os.getenv("VIT_ENDPOINT_URL", VIT_ENDPOINT_URL).strip()
+    if remote_vit_url:
+        logger.info(
+            "[ADAPT] Remote ViT endpoint configured (%s); skipping local PyTorch ViT load.",
+            remote_vit_url,
+        )
+        vision_pipe = None
+    else:
+        logger.info("[ADAPT] Loading Pretrained Vision Model...")
+        vision_pipe = load_vit_emotion_pipeline()
 
     logger.info("[ADAPT] Loading Pretrained Text Model...")
     text_model_id = "j-hartmann/emotion-english-distilroberta-base"
@@ -147,13 +156,16 @@ class VisionBridge:
         self._pipeline = pipeline
         self._lock = threading.Lock()
         self._privacy_mode = False
-        self._telemetry = VisionTelemetry()
+        self._telemetry = pipeline.latest_telemetry()
 
     def set_privacy_mode(self, enabled: bool) -> None:
         with self._lock:
             self._privacy_mode = bool(enabled)
             if self._privacy_mode:
-                self._telemetry = VisionTelemetry()
+                self._telemetry = VisionTelemetry(
+                    remote_mode=self._pipeline.remote_mode,
+                    remote_online=self._pipeline.remote_online,
+                )
 
     def process_video_frame(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
@@ -187,7 +199,10 @@ class VisionBridge:
     def snapshot(self) -> VisionTelemetry:
         with self._lock:
             if self._privacy_mode:
-                return VisionTelemetry()
+                return VisionTelemetry(
+                    remote_mode=self._pipeline.remote_mode,
+                    remote_online=self._pipeline.remote_online,
+                )
             return self._telemetry
 
 
@@ -699,6 +714,13 @@ def render_live_telemetry_panel() -> None:
                 st.badge(f"Multimodal · {tel.fps:.1f} FPS", color="green")
             else:
                 st.badge(f"Text Fallback · {tel.fps:.1f} FPS", color="yellow")
+
+            if tel.remote_mode and tel.remote_online:
+                st.badge("⚡ ViT: Colab T4 GPU", color="green")
+            elif tel.remote_mode and not tel.remote_online:
+                st.badge("⚠️ Vision Remote Offline (Text-Only Fallback)", color="red")
+            else:
+                st.badge("💻 ViT: Local CPU", color="blue")
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Turn", f"{s['turn']}/{agent.MAX_TURNS}", border=True)

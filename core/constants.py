@@ -2,8 +2,14 @@
 core/constants.py
 -----------------
 Shared constants for emotion taxonomy, RL action space, walk-away guardrails,
-and video frame analysis sizing.
+video frame analysis sizing, and remote Colab GPU ViT offload configuration.
 """
+
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 NUM_EMOTIONS = 7
 EMOTION_NAMES = ["Angry", "Disgust", "Fear", "Happy", "Neutral", "Sad", "Surprise"]
@@ -34,3 +40,9 @@ WA_STALL_N = 5
 ANALYSIS_W = 320
 ANALYSIS_H = 240
 SKIP_FRAMES = 5
+
+# Remote Colab T4 GPU ViT Offload Configuration
+VIT_ENDPOINT_URL = os.getenv("VIT_ENDPOINT_URL", "").strip().rstrip("/")
+VIT_REQUEST_TIMEOUT = float(os.getenv("VIT_REQUEST_TIMEOUT", "1.8"))
+VIT_MIN_INTERVAL_SEC = float(os.getenv("VIT_MIN_INTERVAL_SEC", "0.40"))
+VIT_MAX_CONSECUTIVE_FAILURES = int(os.getenv("VIT_MAX_CONSECUTIVE_FAILURES", "3"))

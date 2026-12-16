@@ -13,6 +13,7 @@ Rules enforced:
 
 import collections
 from dataclasses import dataclass, field
+import io
 import logging
 import math
 import os
@@ -27,13 +28,24 @@ from PIL import Image
 import requests
 from transformers import pipeline as hf_pipeline
 
-from core.constants import EMOTION_EPS, EMOTION_NAMES, _NEUTRAL_VEC
+from core.constants import (
+    ANALYSIS_W,
+    EMOTION_EPS,
+    EMOTION_NAMES,
+    SKIP_FRAMES,
+    VIT_ENDPOINT_URL,
+    VIT_MAX_CONSECUTIVE_FAILURES,
+    VIT_MIN_INTERVAL_SEC,
+    VIT_REQUEST_TIMEOUT,
+    _NEUTRAL_VEC,
+)
 from perception.preprocess import (
     TemporalEmotionSmoother,
     _safe_vec,
     apply_clahe_lab,
     compute_lighting_quality,
     crop_and_align_face,
+    downscale_for_analysis,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,18 +59,18 @@ FACE_LANDMARKER_URL = (
     "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 )
 
-# Representative subset of MediaPipe 478 face-mesh indices for a clean HUD overlay
+# Representative 40-point subset of MediaPipe 478 face-mesh indices for a fast, clean HUD overlay
 KEY_MESH_INDICES: Tuple[int, ...] = (
-    # Jaw & contour
-    10, 152, 234, 454, 127, 356, 172, 397,
-    # Left & right eyes
+    # Jaw, forehead & cheek contour (12)
+    10, 152, 234, 454, 127, 356, 172, 397, 50, 280, 151, 200,
+    # Left & right eyes (8)
     33, 133, 159, 145, 263, 362, 386, 374,
-    # Eyebrows
+    # Eyebrows (6)
     70, 105, 107, 300, 334, 336,
-    # Nose bridge & tip
+    # Nose bridge & tip (7)
     1, 2, 4, 6, 168, 98, 327,
-    # Mouth outer/inner corners
-    61, 291, 0, 17, 13, 14,
+    # Mouth outer/inner corners (7)
+    61, 291, 0, 17, 13, 14, 78,
 )
 
 HUD_EMOTION_BGR: Dict[str, Tuple[int, int, int]] = {
@@ -90,6 +102,8 @@ class VisionTelemetry:
     fps: float = 0.0
     latency_ms: float = 0.0
     vit_latency_ms: float = 0.0
+    remote_mode: bool = False
+    remote_online: bool = False
 
 
 def ensure_face_landmarker_model(
@@ -196,7 +210,14 @@ def compute_visual_confidence(
 
 
 def load_vit_emotion_pipeline():
-    """Loads `trpakov/vit-face-expression` preferring local HuggingFace cache."""
+    """Loads `trpakov/vit-face-expression` locally with CPU thread cap when remote offload is disabled."""
+    try:
+        import torch
+
+        torch.set_num_threads(2)
+    except Exception as exc:
+        logger.debug("Could not cap torch CPU threads: %s", exc)
+
     from transformers import AutoImageProcessor, AutoModelForImageClassification
 
     model_id = "trpakov/vit-face-expression"
@@ -233,7 +254,14 @@ def classify_face_crop(pil_crop: Image.Image, vision_pipe) -> np.ndarray:
         raise TypeError(
             f"classify_face_crop requires a PIL.Image crop, got {type(pil_crop).__name__}."
         )
-    results = vision_pipe(pil_crop)
+    try:
+        import torch
+
+        with torch.inference_mode():
+            results = vision_pipe(pil_crop)
+    except ImportError:
+        results = vision_pipe(pil_crop)
+
     vec = np.full(7, EMOTION_EPS, dtype="float32")
     mapping = {
         "anger": 0,
@@ -252,6 +280,33 @@ def classify_face_crop(pil_crop: Image.Image, vision_pipe) -> np.ndarray:
         if label in mapping:
             vec[mapping[label]] = float(item["score"])
     return _safe_vec(vec)
+
+
+def encode_pil_crop_bytes(
+    pil_crop: Image.Image,
+    jpeg_quality: int = 85,
+) -> Tuple[bytes, str, str]:
+    """
+    Serializes a 224x224 `PIL.Image` face crop strictly in-memory (zero disk I/O)
+    to JPEG bytes (`quality=85`), falling back to PNG if JPEG encoding is unavailable.
+    """
+    if not isinstance(pil_crop, Image.Image):
+        raise TypeError(
+            f"encode_pil_crop_bytes requires a PIL.Image crop, got {type(pil_crop).__name__}."
+        )
+    rgb_crop = pil_crop.convert("RGB")
+    if rgb_crop.size != (224, 224):
+        rgb_crop = rgb_crop.resize((224, 224), Image.Resampling.BILINEAR)
+
+    buf = io.BytesIO()
+    try:
+        rgb_crop.save(buf, format="JPEG", quality=int(jpeg_quality))
+        return buf.getvalue(), "face_crop.jpg", "image/jpeg"
+    except Exception as exc:
+        logger.debug("In-memory JPEG encode fallback to PNG: %s", exc)
+        buf = io.BytesIO()
+        rgb_crop.save(buf, format="PNG")
+        return buf.getvalue(), "face_crop.png", "image/png"
 
 
 def draw_hud(
@@ -374,8 +429,8 @@ def draw_hud(
 class VisionPerceptionPipeline:
     """
     End-to-end algorithmic + deep learning perception pipeline:
-    LAB CLAHE -> MediaPipe FaceLandmarker (3D pose, landmarks, PIL crop) ->
-    throttled background ViT facial expression classifier + 5s EMA temporal smoother.
+    320px LAB CLAHE -> MediaPipe FaceLandmarker (VIDEO/IMAGE mode, 3D pose, PIL crop) ->
+    throttled background ViT classifier (Remote Colab T4 GPU or Local CPU) + 5s EMA smoother.
     """
 
     def __init__(
@@ -384,26 +439,87 @@ class VisionPerceptionPipeline:
         model_path: str = DEFAULT_FACE_LANDMARKER_PATH,
         window_seconds: float = 5.0,
         ema_alpha: float = 0.35,
-        vit_min_interval_sec: float = 0.20,
+        vit_min_interval_sec: Optional[float] = None,
         enable_background_vit: bool = True,
+        vit_endpoint_url: Optional[str] = None,
+        vit_request_timeout: Optional[float] = None,
+        vit_max_consecutive_failures: Optional[int] = None,
     ):
         self.model_path = ensure_face_landmarker_model(model_path)
-        self.vision_pipe = (
-            vision_pipe if vision_pipe is not None else load_vit_emotion_pipeline()
+        with open(self.model_path, "rb") as f:
+            self._model_bytes = f.read()
+
+        if vit_endpoint_url is not None:
+            resolved_url = str(vit_endpoint_url).strip().rstrip("/")
+        elif vision_pipe is not None:
+            resolved_url = ""
+        else:
+            resolved_url = os.getenv("VIT_ENDPOINT_URL", VIT_ENDPOINT_URL).strip().rstrip("/")
+
+        self.vit_endpoint_url: str = resolved_url
+        self.remote_mode: bool = bool(self.vit_endpoint_url)
+        self.vit_request_timeout: float = float(
+            vit_request_timeout
+            if vit_request_timeout is not None
+            else os.getenv("VIT_REQUEST_TIMEOUT", str(VIT_REQUEST_TIMEOUT))
         )
+        self.vit_min_interval_sec: float = float(
+            vit_min_interval_sec
+            if vit_min_interval_sec is not None
+            else os.getenv("VIT_MIN_INTERVAL_SEC", str(VIT_MIN_INTERVAL_SEC))
+        )
+        self.vit_max_consecutive_failures: int = max(
+            1,
+            int(
+                vit_max_consecutive_failures
+                if vit_max_consecutive_failures is not None
+                else os.getenv(
+                    "VIT_MAX_CONSECUTIVE_FAILURES", str(VIT_MAX_CONSECUTIVE_FAILURES)
+                )
+            ),
+        )
+
+        self._http_session: Optional[requests.Session] = None
+        self._consecutive_failures: int = 0
+        self._remote_online: bool = False
+
+        if self.remote_mode:
+            # Do NOT load local PyTorch ViT model when offloading to Colab T4 GPU
+            self.vision_pipe = None
+            self._http_session = requests.Session()
+            self._remote_online = self._check_remote_health()
+        else:
+            self.vision_pipe = (
+                vision_pipe if vision_pipe is not None else load_vit_emotion_pipeline()
+            )
+
         self.smoother = TemporalEmotionSmoother(
             window_seconds=window_seconds, alpha=ema_alpha
         )
-        self.vit_min_interval_sec = float(vit_min_interval_sec)
 
-        self._landmarker = self._create_landmarker(self.model_path)
         self._landmarker_lock = threading.Lock()
+        self._video_landmarker = None
+        self._image_landmarker = None
+        self._last_video_ts_ms: int = 0
+        if enable_background_vit:
+            self._video_landmarker = self._create_landmarker_from_bytes(
+                self._model_bytes, video_mode=True
+            )
+        else:
+            self._image_landmarker = self._create_landmarker_from_bytes(
+                self._model_bytes, video_mode=False
+            )
 
         self._state_lock = threading.Lock()
-        self._latest_telemetry = VisionTelemetry()
+        self._latest_telemetry = VisionTelemetry(
+            remote_mode=self.remote_mode,
+            remote_online=self._remote_online,
+        )
         self._smoothed_vec = _safe_vec(_NEUTRAL_VEC)
         self._last_vit_latency_ms = 0.0
         self._frame_times: collections.deque = collections.deque(maxlen=30)
+        self._stream_frame_idx: int = 0
+        self._cached_lighting_quality: Optional[float] = None
 
         self._crop_q: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
@@ -414,22 +530,157 @@ class VisionPerceptionPipeline:
             )
             self._worker_thread.start()
 
+    @property
+    def remote_online(self) -> bool:
+        with self._state_lock:
+            return self._remote_online
+
+    @property
+    def consecutive_failures(self) -> int:
+        with self._state_lock:
+            return self._consecutive_failures
+
+    def _check_remote_health(self) -> bool:
+        """Startup GET `{VIT_ENDPOINT_URL}/health` probe (2.0s timeout) to initialize `remote_online`."""
+        if not self.remote_mode or self._http_session is None:
+            return False
+        health_url = f"{self.vit_endpoint_url}/health"
+        try:
+            resp = self._http_session.get(health_url, timeout=2.0)
+            ok = 200 <= resp.status_code < 300
+            if ok:
+                logger.info("Remote ViT server online at %s", self.vit_endpoint_url)
+            else:
+                logger.warning(
+                    "Remote ViT health check returned HTTP %d from %s",
+                    resp.status_code,
+                    health_url,
+                )
+            return ok
+        except Exception as exc:
+            logger.warning("Remote ViT health check failed (%s): %s", health_url, exc)
+            return False
+
     @staticmethod
-    def _create_landmarker(model_path: str):
+    def _create_landmarker_from_bytes(model_bytes: bytes, video_mode: bool = True):
         import mediapipe as mp
 
-        with open(model_path, "rb") as f:
-            model_bytes = f.read()
-
+        running_mode = (
+            mp.tasks.vision.RunningMode.VIDEO
+            if video_mode
+            else mp.tasks.vision.RunningMode.IMAGE
+        )
         base_options = mp.tasks.BaseOptions(model_asset_buffer=model_bytes)
         options = mp.tasks.vision.FaceLandmarkerOptions(
             base_options=base_options,
-            running_mode=mp.tasks.vision.RunningMode.IMAGE,
+            running_mode=running_mode,
             num_faces=1,
-            output_face_blendshapes=True,
+            output_face_blendshapes=False,
             output_facial_transformation_matrixes=True,
         )
         return mp.tasks.vision.FaceLandmarker.create_from_options(options)
+
+    def _detect_landmarks(self, mp_image, use_video_mode: bool):
+        with self._landmarker_lock:
+            if use_video_mode:
+                if self._video_landmarker is None:
+                    self._video_landmarker = self._create_landmarker_from_bytes(
+                        self._model_bytes, video_mode=True
+                    )
+                now_ms = int(time.monotonic() * 1000)
+                ts_ms = (
+                    now_ms
+                    if now_ms > self._last_video_ts_ms
+                    else (self._last_video_ts_ms + 1)
+                )
+                self._last_video_ts_ms = ts_ms
+                return self._video_landmarker.detect_for_video(mp_image, ts_ms)
+
+            if self._image_landmarker is None:
+                self._image_landmarker = self._create_landmarker_from_bytes(
+                    self._model_bytes, video_mode=False
+                )
+            return self._image_landmarker.detect(mp_image)
+
+    def _predict_remote_crop(self, pil_crop: Image.Image) -> np.ndarray:
+        """Sends an in-memory 224x224 JPEG/PNG crop to `{VIT_ENDPOINT_URL}/predict` and validates 7-class `probs`."""
+        if self._http_session is None:
+            raise RuntimeError("Remote HTTP session is not initialized.")
+        img_bytes, filename, mime_type = encode_pil_crop_bytes(pil_crop, jpeg_quality=85)
+        resp = self._http_session.post(
+            f"{self.vit_endpoint_url}/predict",
+            files={"image": (filename, img_bytes, mime_type)},
+            timeout=self.vit_request_timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict) or "probs" not in payload:
+            raise ValueError("Remote ViT JSON response missing 'probs' key.")
+        probs = payload["probs"]
+        if (
+            not isinstance(probs, (list, tuple))
+            or len(probs) != len(EMOTION_NAMES)
+            or any(
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                for val in probs
+            )
+        ):
+            raise ValueError(f"Malformed 7-element 'probs' list from remote ViT: {probs!r}")
+        return _safe_vec(np.asarray(probs, dtype="float32"))
+
+    def _run_vit_inference(self, pil_crop: Image.Image) -> Tuple[np.ndarray, float]:
+        """Executes one remote or local ViT pass, updating EMA smoother and remote health state safely."""
+        t0 = time.perf_counter()
+        if self.remote_mode:
+            try:
+                raw_vec = self._predict_remote_crop(pil_crop)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                with self._state_lock:
+                    emotion_vec = self.smoother.update(raw_vec)
+                    self._smoothed_vec = emotion_vec
+                    self._last_vit_latency_ms = elapsed_ms
+                    self._consecutive_failures = 0
+                    self._remote_online = True
+                return emotion_vec.copy(), elapsed_ms
+            except Exception as exc:
+                with self._state_lock:
+                    self._consecutive_failures += 1
+                    failures = self._consecutive_failures
+                    if failures >= self.vit_max_consecutive_failures:
+                        self._remote_online = False
+                    preserved_vec = self._smoothed_vec.copy()
+                    last_ms = self._last_vit_latency_ms
+                if failures >= self.vit_max_consecutive_failures:
+                    logger.error(
+                        "Remote ViT endpoint offline after %d consecutive failures (%s): %s",
+                        failures,
+                        self.vit_endpoint_url,
+                        exc,
+                    )
+                else:
+                    logger.warning(
+                        "Remote ViT inference error (%d/%d) at %s: %s",
+                        failures,
+                        self.vit_max_consecutive_failures,
+                        self.vit_endpoint_url,
+                        exc,
+                    )
+                return preserved_vec, last_ms
+
+        try:
+            raw_vec = classify_face_crop(pil_crop, self.vision_pipe)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            with self._state_lock:
+                emotion_vec = self.smoother.update(raw_vec)
+                self._smoothed_vec = emotion_vec
+                self._last_vit_latency_ms = elapsed_ms
+            return emotion_vec.copy(), elapsed_ms
+        except Exception as exc:
+            logger.warning("Local ViT inference error: %s", exc)
+            with self._state_lock:
+                return self._smoothed_vec.copy(), self._last_vit_latency_ms
 
     def _vit_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -438,18 +689,14 @@ class VisionPerceptionPipeline:
             except queue.Empty:
                 continue
 
-            t0 = time.perf_counter()
-            try:
-                raw_vec = classify_face_crop(pil_crop, self.vision_pipe)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                with self._state_lock:
-                    self._smoothed_vec = self.smoother.update(raw_vec)
-                    self._last_vit_latency_ms = elapsed_ms
-            except Exception as exc:
-                logger.warning("Background ViT inference error: %s", exc)
+            t_cycle = time.perf_counter()
+            self._run_vit_inference(pil_crop)
 
             if self.vit_min_interval_sec > 0:
-                time.sleep(self.vit_min_interval_sec)
+                elapsed = time.perf_counter() - t_cycle
+                remaining = self.vit_min_interval_sec - elapsed
+                if remaining > 0:
+                    self._stop_event.wait(remaining)
 
     def _update_fps(self, now: float) -> float:
         self._frame_times.append(now)
@@ -468,8 +715,8 @@ class VisionPerceptionPipeline:
     ) -> Tuple[np.ndarray, VisionTelemetry]:
         """
         Runs full perception pipeline on a single BGR frame.
-        Set `sync_vit=True` for deterministic single-image headless tests;
-        leave `sync_vit=False` for high-FPS real-time streaming.
+        Set `sync_vit=True` for deterministic single-image headless tests (`RunningMode.IMAGE`);
+        leave `sync_vit=False` for high-FPS real-time streaming (`RunningMode.VIDEO` + 320px analysis).
         """
         import mediapipe as mp
 
@@ -477,16 +724,35 @@ class VisionPerceptionPipeline:
         fps = self._update_fps(t_start)
 
         if bgr_frame is None or bgr_frame.size == 0:
-            empty_tel = VisionTelemetry(fps=fps)
+            with self._state_lock:
+                rem_online = self._remote_online
+            empty_tel = VisionTelemetry(
+                fps=fps,
+                remote_mode=self.remote_mode,
+                remote_online=rem_online,
+            )
             return np.zeros((240, 320, 3), dtype=np.uint8), empty_tel
 
-        lighting_quality = compute_lighting_quality(bgr_frame)
-        norm_bgr = apply_clahe_lab(bgr_frame)
-        rgb_contig = np.ascontiguousarray(cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2RGB))
+        # Downscale incoming frame to max width 320px for fast quality scoring, CLAHE, and MediaPipe
+        small_bgr, scale = downscale_for_analysis(bgr_frame, max_width=ANALYSIS_W)
+        if sync_vit:
+            lighting_quality = compute_lighting_quality(small_bgr)
+        else:
+            if (
+                self._stream_frame_idx % SKIP_FRAMES == 0
+                or self._cached_lighting_quality is None
+            ):
+                self._cached_lighting_quality = compute_lighting_quality(small_bgr)
+            self._stream_frame_idx += 1
+            lighting_quality = self._cached_lighting_quality
+
+        norm_small_bgr = apply_clahe_lab(small_bgr)
+        rgb_contig = np.ascontiguousarray(
+            cv2.cvtColor(norm_small_bgr, cv2.COLOR_BGR2RGB)
+        )
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_contig)
 
-        with self._landmarker_lock:
-            result = self._landmarker.detect(mp_image)
+        result = self._detect_landmarks(mp_image, use_video_mode=not sync_vit)
 
         has_face = bool(result.face_landmarks and len(result.face_landmarks) > 0)
         if not has_face:
@@ -499,6 +765,8 @@ class VisionPerceptionPipeline:
 
             neutral_vec = _safe_vec(_NEUTRAL_VEC)
             latency_ms = (time.perf_counter() - t_start) * 1000.0
+            with self._state_lock:
+                rem_online = self._remote_online
             telemetry = VisionTelemetry(
                 face_detected=False,
                 face_crop=None,
@@ -514,6 +782,8 @@ class VisionPerceptionPipeline:
                 fps=fps,
                 latency_ms=latency_ms,
                 vit_latency_ms=0.0,
+                remote_mode=self.remote_mode,
+                remote_online=rem_online,
             )
             with self._state_lock:
                 self._latest_telemetry = telemetry
@@ -534,19 +804,24 @@ class VisionPerceptionPipeline:
                 logger.debug("Head pose matrix parse fallback: %s", exc)
 
         attention = compute_attention_score(yaw, pitch)
-        confidence = compute_visual_confidence(True, lighting_quality, attention)
-        pil_crop, bbox = crop_and_align_face(
-            norm_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
-        )
+        raw_confidence = compute_visual_confidence(True, lighting_quality, attention)
+
+        # Map normalized landmarks back onto the full display frame for bbox & 224x224 PIL crop
+        if scale == 1.0:
+            pil_crop, bbox = crop_and_align_face(
+                norm_small_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
+            )
+        else:
+            pil_crop, bbox = crop_and_align_face(
+                bgr_frame,
+                landmarks=landmarks,
+                padding=0.15,
+                roll_deg=roll,
+                normalize_clahe=True,
+            )
 
         if sync_vit or self._worker_thread is None:
-            t_vit = time.perf_counter()
-            raw_vec = classify_face_crop(pil_crop, self.vision_pipe)
-            vit_ms = (time.perf_counter() - t_vit) * 1000.0
-            with self._state_lock:
-                emotion_vec = self.smoother.update(raw_vec)
-                self._smoothed_vec = emotion_vec
-                self._last_vit_latency_ms = vit_ms
+            emotion_vec, vit_ms = self._run_vit_inference(pil_crop)
         else:
             if not self._crop_q.empty():
                 try:
@@ -560,6 +835,16 @@ class VisionPerceptionPipeline:
             with self._state_lock:
                 emotion_vec = self._smoothed_vec.copy()
                 vit_ms = self._last_vit_latency_ms
+
+        with self._state_lock:
+            rem_online = self._remote_online
+
+        # Critical Graceful-Degradation Gate:
+        # Clamp confidence to 0.0 when remote ViT is offline so fuse_affect & MeetingCoPilot
+        # automatically switch to text_only_fallback / low_confidence standby.
+        confidence = (
+            0.0 if (self.remote_mode and not rem_online) else raw_confidence
+        )
 
         dom_emotion = EMOTION_NAMES[int(np.argmax(emotion_vec))]
         latency_ms = (time.perf_counter() - t_start) * 1000.0
@@ -578,6 +863,8 @@ class VisionPerceptionPipeline:
             fps=fps,
             latency_ms=latency_ms,
             vit_latency_ms=vit_ms,
+            remote_mode=self.remote_mode,
+            remote_online=rem_online,
         )
         with self._state_lock:
             self._latest_telemetry = telemetry
@@ -595,10 +882,18 @@ class VisionPerceptionPipeline:
         self._stop_event.set()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.0)
+        if self._http_session is not None:
+            try:
+                self._http_session.close()
+            except Exception as exc:
+                logger.debug("Error closing remote ViT HTTP session: %s", exc)
+            self._http_session = None
         with self._landmarker_lock:
-            if self._landmarker is not None:
-                try:
-                    self._landmarker.close()
-                except Exception as exc:
-                    logger.debug("Error closing FaceLandmarker: %s", exc)
-                self._landmarker = None
+            for attr in ("_video_landmarker", "_image_landmarker"):
+                lm = getattr(self, attr, None)
+                if lm is not None:
+                    try:
+                        lm.close()
+                    except Exception as exc:
+                        logger.debug("Error closing FaceLandmarker (%s): %s", attr, exc)
+                    setattr(self, attr, None)

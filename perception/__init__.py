@@ -11,6 +11,7 @@ from perception.preprocess import (
     assess_frame_quality,
     compute_lighting_quality,
     crop_and_align_face,
+    downscale_for_analysis,
 )
 from perception.screen_capture import (
     SCREEN_REGION_PRESETS,
@@ -52,6 +53,7 @@ __all__ = [
     "compute_lighting_quality",
     "compute_visual_confidence",
     "crop_and_align_face",
+    "downscale_for_analysis",
     "draw_hud",
     "ensure_face_landmarker_model",
     "load_vit_emotion_pipeline",
