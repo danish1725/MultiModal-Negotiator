@@ -1,9 +1,10 @@
 """
 app.py
 ------
-ADAPT Assistant & Post-Session Coaching Dashboard (Stage 4)
-Thin Streamlit UI wired to `core/` (strategy, fusion, NLG, profiles, scraper)
-and `perception/` (MediaPipe FaceLandmarker + CLAHE + ViT crop pipeline).
+ADAPT Assistant & Post-Session Coaching Dashboard
+Frosted-Glass Navy / Cream / Coral Streamlit UI wired to `ui/theme.py`,
+`core/` (strategy, fusion, NLG, profiles, scraper, copilot), and
+`perception/` (MediaPipe FaceLandmarker + CLAHE + ViT crop + mss capture).
 """
 
 import logging
@@ -34,6 +35,7 @@ from core import (
     IDX_HAP,
     IDX_NEU,
     IDX_SUR,
+    MeetingCoPilot,
     RLNegotiationAgent,
     WA_NEGATIVE_N,
     WA_NONSENSE_N,
@@ -50,10 +52,24 @@ from core import (
     scrape_product_url,
 )
 from perception import (
+    CoPilotCaptureRunner,
+    SCREEN_REGION_PRESETS,
+    ScreenCaptureSource,
+    VideoFileOrCamSource,
     VisionPerceptionPipeline,
     VisionTelemetry,
     _safe_vec,
     load_vit_emotion_pipeline,
+)
+from ui.theme import (
+    COLORS,
+    PLOTLY_THEME,
+    apply_plotly_theme,
+    inject_theme,
+    render_feature_strip,
+    render_header,
+    render_nudge_card,
+    render_status_banner,
 )
 
 warnings.filterwarnings("ignore")
@@ -114,6 +130,12 @@ def get_shared_vision_pipeline() -> VisionPerceptionPipeline:
     return VisionPerceptionPipeline(vision_pipe=vm_pipe)
 
 
+@st.cache_resource
+def get_copilot_vision_pipeline() -> VisionPerceptionPipeline:
+    vm_pipe, _ = load_models()
+    return VisionPerceptionPipeline(vision_pipe=vm_pipe)
+
+
 class VisionBridge:
     """
     Thread-safe bridge between `streamlit-webrtc`'s background `video_frame_callback`
@@ -142,14 +164,14 @@ class VisionBridge:
 
         if priv:
             h, w = img.shape[:2]
-            dark = np.zeros_like(img)
+            dark = np.full_like(img, (46, 24, 14))
             cv2.putText(
                 dark,
                 "PRIVACY MODE (TEXT-ONLY)",
                 (max(12, w // 8), h // 2),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
-                (92, 160, 201),
+                (91, 107, 255),
                 2,
                 cv2.LINE_AA,
             )
@@ -211,36 +233,108 @@ def compute_bluff_score(
 
 
 # ==============================================================================
-# PLOTLY VISUALIZATION BUILDERS
+# PLOTLY CHARTS (Styled with ui.theme.PLOTLY_THEME)
 # ==============================================================================
 def incongruence_gauge_chart(score: float) -> go.Figure:
     fig = go.Figure(
         go.Indicator(
             mode="gauge+number",
             value=round(float(score) * 100.0, 1),
-            number=dict(suffix="%", font=dict(color="#c9a05c", size=22)),
+            number=dict(
+                suffix="%",
+                font=dict(
+                    family="Plus Jakarta Sans, Inter, sans-serif",
+                    color=COLORS["cream"],
+                    size=24,
+                ),
+            ),
             gauge=dict(
-                axis=dict(range=[0, 100]),
-                bar=dict(color="#c9a05c"),
+                axis=dict(
+                    range=[0, 100],
+                    tickfont=dict(color=COLORS["cream_subtle"], size=10),
+                ),
+                bar=dict(color=PLOTLY_THEME["primary_series"]),
+                bgcolor="rgba(14, 24, 46, 0.45)",
+                borderwidth=1,
+                bordercolor=COLORS["cream_border"],
                 steps=[
-                    dict(range=[0, 40], color="rgba(46, 204, 113, 0.14)"),
-                    dict(range=[40, 65], color="rgba(230, 126, 34, 0.16)"),
-                    dict(range=[65, 100], color="rgba(212, 87, 74, 0.22)"),
+                    dict(range=[0, 40], color="rgba(94, 234, 212, 0.12)"),
+                    dict(range=[40, 65], color="rgba(246, 189, 96, 0.15)"),
+                    dict(range=[65, 100], color="rgba(255, 107, 91, 0.22)"),
                 ],
-                threshold=dict(line=dict(color="#d4574a", width=2), value=45),
+                threshold=dict(
+                    line=dict(color=COLORS["coral"], width=2.5), value=45
+                ),
             ),
             title=dict(
-                text="Affect Incongruence / Bluff Index",
-                font=dict(color="#b8aa96", size=11),
+                text="Incongruence / Bluff Index",
+                font=dict(
+                    family="Plus Jakarta Sans, Inter, sans-serif",
+                    color=COLORS["cream_muted"],
+                    size=11,
+                ),
             ),
         )
     )
-    fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        margin=dict(l=18, r=18, t=32, b=8),
-        height=175,
+    return apply_plotly_theme(
+        fig, height=175, margin={"l": 16, "r": 16, "t": 34, "b": 8}
     )
-    return fig
+
+
+def emotion_radar_chart(
+    face_vec, fused_vec, privacy_mode: bool = False
+) -> go.Figure:
+    theta = EMOTION_NAMES + [EMOTION_NAMES[0]]
+    fused_vals = _safe_vec(fused_vec).tolist()
+    fused_closed = fused_vals + [fused_vals[0]]
+
+    fig = go.Figure()
+    if not privacy_mode:
+        face_vals = _safe_vec(face_vec).tolist()
+        face_closed = face_vals + [face_vals[0]]
+        fig.add_trace(
+            go.Scatterpolar(
+                r=face_closed,
+                theta=theta,
+                name="Face (ViT)",
+                fill="toself",
+                fillcolor=COLORS["sky_fill"],
+                line=dict(color=PLOTLY_THEME["secondary_series"], width=2),
+            )
+        )
+
+    fig.add_trace(
+        go.Scatterpolar(
+            r=fused_closed,
+            theta=theta,
+            name="Text-Only" if privacy_mode else "Fused",
+            fill="toself",
+            fillcolor=COLORS["coral_fill"],
+            line=dict(color=PLOTLY_THEME["primary_series"], width=2.5),
+        )
+    )
+    fig.update_layout(
+        polar=dict(
+            bgcolor="rgba(14, 24, 46, 0.45)",
+            radialaxis=dict(
+                visible=True,
+                range=[0, 1],
+                tickvals=[0.25, 0.5, 0.75],
+                ticktext=["25%", "50%", "75%"],
+                gridcolor= PLOTLY_THEME["gridcolor"],
+                linecolor=COLORS["cream_border"],
+                tickfont=dict(color=COLORS["cream_subtle"], size=8),
+            ),
+            angularaxis=dict(
+                gridcolor=PLOTLY_THEME["gridcolor"],
+                linecolor=COLORS["cream_border"],
+                tickfont=dict(color=COLORS["cream"], size=10),
+            ),
+        )
+    )
+    return apply_plotly_theme(
+        fig, height=205, margin={"l": 28, "r": 28, "t": 26, "b": 14}
+    )
 
 
 def emotion_distribution_chart(
@@ -255,9 +349,11 @@ def emotion_distribution_chart(
                 name="Face (ViT Crop)",
                 x=EMOTION_NAMES,
                 y=fp,
-                marker_color=EMOTION_COLORS,
+                marker_color=PLOTLY_THEME["secondary_series"],
+                marker_line=dict(color=COLORS["cream_border"], width=1),
                 text=[f"{p:.0f}%" for p in fp],
                 textposition="outside",
+                textfont=dict(color=COLORS["cream_muted"], size=10),
             )
         )
     fig.add_trace(
@@ -265,41 +361,36 @@ def emotion_distribution_chart(
             name="Text-Only Fused" if privacy_mode else "Fused Affect",
             x=EMOTION_NAMES,
             y=mp,
-            marker_color=(
-                EMOTION_COLORS if privacy_mode else ["rgba(232,220,200,0.22)"] * 7
-            ),
-            marker_line=dict(color=EMOTION_COLORS, width=2),
+            marker_color=PLOTLY_THEME["primary_series"],
+            marker_line=dict(color="rgba(255,255,255,0.22)", width=1),
             text=[f"{p:.0f}%" for p in mp],
             textposition="outside",
+            textfont=dict(color=COLORS["cream"], size=10),
         )
     )
     fig.update_layout(
         barmode="group",
-        xaxis=dict(showgrid=False, tickfont=dict(color="#cbbba2", size=11)),
-        yaxis=dict(range=[0, 118], showticklabels=False, showgrid=False),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1.0,
-            font=dict(color="#b8aa96", size=10),
-            bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(
+            showgrid=False,
+            tickfont=dict(color=COLORS["cream"], size=11),
         ),
-        margin=dict(l=8, r=8, t=24, b=8),
-        height=230,
+        yaxis=dict(
+            range=[0, 118],
+            showticklabels=False,
+            showgrid=True,
+            gridcolor=PLOTLY_THEME["gridcolor"],
+        ),
     )
-    return fig
+    return apply_plotly_theme(
+        fig, height=215, margin={"l": 8, "r": 8, "t": 26, "b": 6}
+    )
 
 
 def coaching_timeline_chart(state: dict) -> go.Figure:
     """
-    Dual-axis Plotly timeline:
-    - Left Y-axis ($): Seller Target Trajectory, Counterpart Offers, and BATNA Floor.
-    - Right Y-axis (%): Fused Negative Affect & Positive Affect per turn.
-    - Annotated markers for `frustration_spike` and high-incongruence `bluff` events.
+    Dual-axis Plotly timeline styled with `ui.theme.PLOTLY_THEME`:
+    - Left Y-axis ($): Assistant Target (Coral), Counterpart Offers (Sky), BATNA Floor (Cream).
+    - Right Y-axis (%): Negative Affect (Coral fill) & Positive Affect (Teal).
     """
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     turns = int(state.get("turn", 0))
@@ -314,13 +405,12 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
             y=price_hist,
             mode="lines+markers",
             name="Assistant Target ($)",
-            line=dict(color="#c9a05c", width=3),
-            marker=dict(size=8, color="#c9a05c"),
+            line=dict(color=PLOTLY_THEME["primary_series"], width=3),
+            marker=dict(size=8, color=PLOTLY_THEME["primary_series"]),
         ),
         secondary_y=False,
     )
 
-    # BATNA floor horizontal line
     max_x = max(turns, 1)
     fig.add_trace(
         go.Scatter(
@@ -328,12 +418,13 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
             y=[ma, ma],
             mode="lines",
             name=f"BATNA Floor (${ma:.0f})",
-            line=dict(color="#d4574a", width=2, dash="dash"),
+            line=dict(
+                color=PLOTLY_THEME["baseline_series"], width=2, dash="dash"
+            ),
         ),
         secondary_y=False,
     )
 
-    # Counterpart offers aligned to their exact turn index (1..turns)
     turn_offers = state.get("turn_buyer_offers") or []
     offer_x = [idx + 1 for idx, val in enumerate(turn_offers) if val is not None]
     offer_y = [float(val) for val in turn_offers if val is not None]
@@ -344,18 +435,26 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
                 y=offer_y,
                 mode="lines+markers",
                 name="Counterpart Offer ($)",
-                line=dict(color="#5bc0de", width=2.5, dash="dot"),
-                marker=dict(size=8, symbol="diamond", color="#5bc0de"),
+                line=dict(
+                    color=PLOTLY_THEME["secondary_series"], width=2.5, dash="dot"
+                ),
+                marker=dict(
+                    size=8,
+                    symbol="diamond",
+                    color=PLOTLY_THEME["secondary_series"],
+                ),
             ),
             secondary_y=False,
         )
 
-    # Negative & Positive Affect trajectories across turns 1..N
     fused_hist = state.get("fused_emotion_history") or []
     if fused_hist:
         t_axis = list(range(1, len(fused_hist) + 1))
         neg_series = [
-            round((float(v[IDX_ANG]) + float(v[IDX_DIS]) + float(v[IDX_FEA])) * 100.0, 1)
+            round(
+                (float(v[IDX_ANG]) + float(v[IDX_DIS]) + float(v[IDX_FEA])) * 100.0,
+                1,
+            )
             for v in fused_hist
         ]
         pos_series = [
@@ -369,9 +468,9 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
                 y=neg_series,
                 mode="lines+markers",
                 name="Negative Affect (%)",
-                line=dict(color="#e67e22", width=2),
+                line=dict(color=COLORS["coral_bright"], width=2),
                 fill="tozeroy",
-                fillcolor="rgba(212, 87, 74, 0.10)",
+                fillcolor="rgba(255, 107, 91, 0.12)",
             ),
             secondary_y=True,
         )
@@ -381,12 +480,11 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
                 y=pos_series,
                 mode="lines+markers",
                 name="Positive Affect (%)",
-                line=dict(color="#2ecc71", width=2),
+                line=dict(color=PLOTLY_THEME["positive_series"], width=2),
             ),
             secondary_y=True,
         )
 
-        # Annotate frustration spikes and bluff turns from timeline_events & bluff_history
         events = state.get("timeline_events") or []
         bluff_hist = state.get("bluff_history") or []
         spike_x, spike_y, spike_texts = [], [], []
@@ -404,7 +502,9 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
             if float(b_val) > 0.45 and 1 <= t_idx <= len(neg_series):
                 bluff_x.append(t_idx)
                 bluff_y.append(neg_series[t_idx - 1])
-                bluff_texts.append(f"Turn {t_idx}: Incongruence/Bluff ({float(b_val):.0%})")
+                bluff_texts.append(
+                    f"Turn {t_idx}: Incongruence/Bluff ({float(b_val):.0%})"
+                )
 
         if spike_x:
             fig.add_trace(
@@ -412,15 +512,16 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
                     x=spike_x,
                     y=spike_y,
                     mode="markers+text",
-                    name="⚡ Frustration Spike",
-                    text=["⚡ Spike"] * len(spike_x),
+                    name="Frustration Spike",
+                    text=["Spike"] * len(spike_x),
                     textposition="top center",
+                    textfont=dict(color=COLORS["cream"], size=10),
                     hovertext=spike_texts,
                     marker=dict(
                         size=14,
                         symbol="star",
-                        color="#ff5252",
-                        line=dict(width=1.5, color="#ffffff"),
+                        color=COLORS["coral"],
+                        line=dict(width=1.5, color=COLORS["cream"]),
                     ),
                 ),
                 secondary_y=True,
@@ -432,23 +533,23 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
                     x=bluff_x,
                     y=bluff_y,
                     mode="markers+text",
-                    name="🎭 Bluff Alert",
-                    text=["🎭 Bluff"] * len(bluff_x),
+                    name="Bluff Alert",
+                    text=["Bluff"] * len(bluff_x),
                     textposition="bottom center",
+                    textfont=dict(color=COLORS["cream"], size=10),
                     hovertext=bluff_texts,
                     marker=dict(
                         size=13,
                         symbol="triangle-up",
-                        color="#f0c040",
-                        line=dict(width=1.5, color="#1a1400"),
+                        color=PLOTLY_THEME["warning_series"],
+                        line=dict(width=1.5, color=COLORS["navy_deep"]),
                     ),
                 ),
                 secondary_y=True,
             )
 
+    apply_plotly_theme(fig, height=370, margin={"l": 16, "r": 16, "t": 42, "b": 16})
     fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(22,19,16,0.65)",
         hovermode="x unified",
         legend=dict(
             orientation="h",
@@ -456,22 +557,23 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
             y=1.02,
             xanchor="left",
             x=0.0,
-            font=dict(color="#cbbba2", size=11),
+            font=dict(color=COLORS["cream_muted"], size=11),
+            bgcolor="rgba(0,0,0,0)",
         ),
-        margin=dict(l=16, r=16, t=42, b=16),
-        height=370,
     )
     fig.update_xaxes(
-        title_text="Negotiation Turn",
+        title_text="Negotiation Turn / Event",
         dtick=1,
-        gridcolor="rgba(255,255,255,0.06)",
-        tickfont=dict(color="#b8aa96"),
+        gridcolor=PLOTLY_THEME["gridcolor"],
+        tickfont=dict(color=COLORS["cream_muted"]),
+        title_font=dict(color=COLORS["cream_muted"]),
     )
     fig.update_yaxes(
         title_text="Price ($)",
-        gridcolor="rgba(255,255,255,0.06)",
+        gridcolor=PLOTLY_THEME["gridcolor"],
         tickprefix="$",
-        tickfont=dict(color="#c9a05c"),
+        tickfont=dict(color=COLORS["cream"]),
+        title_font=dict(color=COLORS["cream"]),
         secondary_y=False,
     )
     fig.update_yaxes(
@@ -479,14 +581,15 @@ def coaching_timeline_chart(state: dict) -> go.Figure:
         range=[0, 105],
         showgrid=False,
         ticksuffix="%",
-        tickfont=dict(color="#e67e22"),
+        tickfont=dict(color=COLORS["cream_muted"]),
+        title_font=dict(color=COLORS["cream_muted"]),
         secondary_y=True,
     )
     return fig
 
 
 # ==============================================================================
-# SESSION STATE & FRAGMENT TELEMETRY PANEL
+# SESSION STATE & FRAGMENT TELEMETRY PANELS
 # ==============================================================================
 def _ss(key: str, default):
     if key not in st.session_state:
@@ -511,7 +614,9 @@ def _start_session(
     )
     prof = get_profile(profile_id)
     counterpart = prof.get("counterpart_label", "Buyer")
-    desc_snippet = f" ({info.get('description', '')[:70]}…)" if info.get("description") else ""
+    desc_snippet = (
+        f" ({info.get('description', '')[:70]}…)" if info.get("description") else ""
+    )
     st.session_state.messages = [
         {
             "role": "assistant",
@@ -565,7 +670,6 @@ def render_live_telemetry_panel() -> None:
     live_attn = 0.0 if priv else float(tel.attention_score)
     last_text = _safe_vec(st.session_state.get("last_text_vec", _NEUTRAL_VEC))
 
-    # Keep latest camera vector accessible for the next chat turn submission
     st.session_state.face_vec = live_face.tolist()
     st.session_state.vision_confidence = live_conf
 
@@ -575,29 +679,26 @@ def render_live_telemetry_panel() -> None:
     w_vis_pct = int(round(fusion_live["w_vis"] * 100))
     w_txt_pct = 100 - w_vis_pct
 
-    # Displayed fused vector reflects latest turn or live preview before turn 1
     shown_fused = (
         fusion_live["fused_vec"]
         if s["turn"] == 0
         else _safe_vec(st.session_state.get("fused_vec", fusion_live["fused_vec"]))
     )
     shown_bluff = (
-        0.0
-        if priv
-        else float(st.session_state.get("bluff_score", 0.0))
+        0.0 if priv else float(st.session_state.get("bluff_score", 0.0))
     )
 
     with st.container(border=True):
         hdr_l, hdr_r = st.columns([3, 2])
         with hdr_l:
-            st.markdown("#### 🧠 Live Multimodal Telemetry")
+            st.markdown("#### Live Multimodal Telemetry")
         with hdr_r:
             if priv:
                 st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
             elif tel.face_detected and live_conf >= 0.25:
-                st.badge(f"📸 Multimodal • {tel.fps:.1f} FPS", color="green")
+                st.badge(f"Multimodal · {tel.fps:.1f} FPS", color="green")
             else:
-                st.badge(f"⚠️ Text Fallback • {tel.fps:.1f} FPS", color="yellow")
+                st.badge(f"Text Fallback · {tel.fps:.1f} FPS", color="yellow")
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Turn", f"{s['turn']}/{agent.MAX_TURNS}", border=True)
@@ -609,7 +710,6 @@ def render_live_telemetry_panel() -> None:
             border=True,
         )
 
-        # Progress & fusion split bars
         b1, b2 = st.columns(2)
         with b1:
             st.progress(
@@ -641,33 +741,169 @@ def render_live_telemetry_panel() -> None:
                 text=f"Assistant Patience: {s['patience']}/{WA_PATIENCE_START}",
             )
 
-        g_col, s_col = st.columns([3, 2])
+        g_col, r_col = st.columns([1.0, 1.0])
         with g_col:
             st.plotly_chart(
                 incongruence_gauge_chart(shown_bluff),
                 width="stretch",
+                theme=None,
                 config={"displayModeBar": False},
                 key="frag_incongruence_gauge",
             )
-        with s_col:
-            st.caption("**Guardrail Counters**")
-            st.metric(
-                "Negative Streak",
-                f"{s['negative_streak']} / {WA_NEGATIVE_N}",
-                border=True,
-            )
-            st.metric(
-                "Stall / Nonsense",
-                f"{s['stall_turns']}/{WA_STALL_N} • {s['nonsense_streak']}/{WA_NONSENSE_N}",
-                border=True,
+        with r_col:
+            st.plotly_chart(
+                emotion_radar_chart(live_face, shown_fused, privacy_mode=priv),
+                width="stretch",
+                theme=None,
+                config={"displayModeBar": False},
+                key="frag_emotion_radar",
             )
 
         st.plotly_chart(
             emotion_distribution_chart(live_face, shown_fused, privacy_mode=priv),
             width="stretch",
+            theme=None,
             config={"displayModeBar": False},
             key="frag_emotion_bars",
         )
+
+        c_neg, c_stl = st.columns(2)
+        c_neg.metric(
+            "Negative Affect Streak",
+            f"{s['negative_streak']} / {WA_NEGATIVE_N}",
+            border=True,
+        )
+        c_stl.metric(
+            "Stall · Nonsense Guardrails",
+            f"{s['stall_turns']}/{WA_STALL_N} · {s['nonsense_streak']}/{WA_NONSENSE_N}",
+            border=True,
+        )
+
+
+@st.fragment(run_every=0.5)
+def render_copilot_live_fragment() -> None:
+    """
+    2 Hz real-time fragment for Tab 2 (Live Call Co-Pilot):
+    renders annotated counterparty HUD video feed, FPS/confidence badges,
+    glassmorphic Tactical Nudge Card (`render_nudge_card`), attention meter,
+    rolling affect trends, and 'Suggest What to Say Next'.
+    """
+    runner: CoPilotCaptureRunner = st.session_state.copilot_runner
+    copilot: MeetingCoPilot = st.session_state.copilot
+    priv: bool = bool(st.session_state.privacy_mode)
+    active_profile = st.session_state.agent.profile
+
+    rgb_frame, tel = runner.latest_snapshot()
+    summary = copilot.rolling_affect_summary()
+    nudge = copilot.active_nudge()
+
+    vid_col, feed_col = st.columns([1.05, 0.95])
+
+    with vid_col:
+        with st.container(border=True):
+            vh_l, vh_r = st.columns([3, 2])
+            with vh_l:
+                st.markdown("#### Counterparty Call Preview")
+            with vh_r:
+                if priv:
+                    st.badge("🔒 Privacy Mode (Capture Disabled)", color="orange")
+                elif runner.is_running:
+                    b_col = "green" if tel.confidence >= 0.25 else "yellow"
+                    st.badge(
+                        f"LIVE · {tel.fps:.1f} FPS · Conf {tel.confidence:.0%}",
+                        color=b_col,
+                    )
+                else:
+                    st.badge("Capture Standby", color="gray")
+
+            if priv:
+                render_status_banner(
+                    "walk",
+                    "🔒 Privacy Mode is active. Toggle Privacy Mode off in the top bar to enable counterparty video capture.",
+                )
+            elif rgb_frame is not None:
+                st.image(rgb_frame, width="stretch")
+            else:
+                st.info(
+                    "Position your **Zoom / Google Meet / Teams** window in the selected screen region "
+                    "(or choose **Live Webcam (Self-Test)**) and click **Start Capture** above."
+                )
+
+            st.caption(
+                f"**Active Call Stage:** `{copilot.current_topic}`"
+                + (
+                    f" — *\"{copilot.last_topic_note}\"*"
+                    if copilot.last_topic_note
+                    else ""
+                )
+            )
+
+    with feed_col:
+        with st.container(border=True):
+            st.markdown("#### Live Tactical Co-Pilot Feed")
+
+            n_type = str(nudge.get("nudge_type", "low_confidence"))
+            n_title = str(nudge.get("title", "Standby"))
+            n_advice = str(nudge.get("advice", ""))
+            att_val = float(np.clip(summary.get("attention_score", 0.0), 0.0, 1.0))
+            vc_val = float(np.clip(summary.get("visual_confidence", 0.0), 0.0, 1.0))
+            meta_line = (
+                f"Stage: {copilot.current_topic} · Dominant Mood: {summary.get('dominant_emotion', 'Neutral')} "
+                f"· Focus: {att_val:.0%} · Confidence: {vc_val:.0%}"
+            )
+            render_nudge_card(
+                level=n_type,
+                title=n_title,
+                advice=n_advice,
+                meta=meta_line,
+            )
+
+            st.progress(
+                att_val,
+                text=f"Counterparty Focus / Gaze Attention: {att_val:.0%}",
+            )
+            st.progress(
+                vc_val,
+                text=f"Visual Signal Confidence: {vc_val:.0%}",
+            )
+
+            st.caption("**Rolling Affect Trends (12s Window)**")
+            t_val = float(summary.get("tension", 0.0))
+            h_val = float(summary.get("hesitation", 0.0))
+            r_val = float(summary.get("receptivity", 0.0))
+            st.progress(t_val, text=f"Tension / Frustration: {t_val:.0%}")
+            st.progress(h_val, text=f"Hesitation / Skepticism: {h_val:.0%}")
+            st.progress(r_val, text=f"Receptivity / Buy Signal: {r_val:.0%}")
+
+            if st.button(
+                "💬 Suggest What to Say Next",
+                type="primary",
+                width="stretch",
+                key="copilot_suggest_btn",
+            ):
+                st.session_state.copilot_suggestion = (
+                    st.session_state.agent.nlp.generate_live_suggestion(
+                        topic=str(summary.get("topic", "General")),
+                        affect_summary=summary,
+                        profile=active_profile,
+                        product_name=st.session_state.agent.product_name,
+                    )
+                )
+
+            if st.session_state.get("copilot_suggestion"):
+                render_nudge_card(
+                    level="receptive_window",
+                    title=f"Suggested Spoken Line ({copilot.current_topic})",
+                    advice=f"“{st.session_state.copilot_suggestion}”",
+                )
+
+            if copilot.meeting_events:
+                with st.expander(
+                    f"Recent Meeting Moments ({len(copilot.meeting_events)})",
+                    expanded=False,
+                ):
+                    for ev in reversed(copilot.meeting_events[-5:]):
+                        st.caption(f"• **#{ev['turn']}** — {ev['event_note']}")
 
 
 # ==============================================================================
@@ -678,8 +914,9 @@ def render_app():
         page_title="ADAPT — Multimodal Negotiation Assistant",
         page_icon="🧠",
         layout="wide",
-        initial_sidebar_state="expanded",
+        initial_sidebar_state="collapsed",
     )
+    inject_theme()
 
     _ss("agent", None)
     _ss("messages", [])
@@ -695,7 +932,13 @@ def render_app():
     _ss("vision_confidence", 0.0)
     _ss("privacy_mode", False)
     _ss("coaching_recap", "")
+    _ss("copilot_coaching_recap", "")
     _ss("vision_bridge", None)
+    _ss("copilot", None)
+    _ss("copilot_runner", None)
+    _ss("copilot_suggestion", "")
+    _ss("copilot_source_mode", "Screen Region (Zoom / Meet / Teams)")
+    _ss("copilot_region_preset", "Right Half of Screen")
 
     _, text_pipe = load_models()
     rl_model = load_rl_model()
@@ -704,18 +947,117 @@ def render_app():
     if st.session_state.vision_bridge is None:
         st.session_state.vision_bridge = VisionBridge(get_shared_vision_pipeline())
 
+    if st.session_state.copilot is None:
+        st.session_state.copilot = MeetingCoPilot()
+
+    if st.session_state.copilot_runner is None:
+        st.session_state.copilot_runner = CoPilotCaptureRunner(
+            get_copilot_vision_pipeline()
+        )
+
     if st.session_state.agent is None:
         st.session_state.agent = RLNegotiationAgent(
             rl_model=rl_model,
             profile_id=st.session_state.profile_id,
         )
 
-    # ------------------------------------------------------------------
-    # SIDEBAR: Domain Profile Selector, Privacy Mode & Session Setup
-    # ------------------------------------------------------------------
-    with st.sidebar:
-        st.header("⚙️ Session & Controls")
+    # Reserve top slot so `render_header` always displays the freshest post-action state
+    header_slot = st.container()
 
+    # ------------------------------------------------------------------
+    # TOP GLASS ACTION BAR: Popover Session Setup & Quick Privacy Toggle
+    # ------------------------------------------------------------------
+    ctrl_l, ctrl_m, ctrl_r = st.columns([1.35, 1.55, 2.1])
+    with ctrl_l:
+        with st.popover("⚙️ Session Setup", width="stretch"):
+            st.markdown("##### Domain Profile & Deal Parameters")
+            profile_keys = list(profiles.keys())
+            current_idx = (
+                profile_keys.index(st.session_state.profile_id)
+                if st.session_state.profile_id in profile_keys
+                else 0
+            )
+            selected_pid = st.selectbox(
+                "Domain Profile",
+                options=profile_keys,
+                index=current_idx,
+                key="profile_selectbox",
+                format_func=lambda pid: profiles[pid].get("label", pid),
+            )
+            profile_changed = selected_pid != st.session_state.profile_id
+            st.session_state.profile_id = selected_pid
+            active_prof = get_profile(selected_pid)
+
+            st.caption(f"**Role Framing:** {active_prof.get('role_framing', '')}")
+            st.caption(f"**Tone Policy:** {active_prof.get('tone_policy', '')}")
+
+            def_lp = int(active_prof.get("default_listing_price", 200))
+            def_ma = max(
+                1,
+                int(
+                    round(
+                        def_lp * float(active_prof.get("batna_floor_ratio", 0.60))
+                    )
+                ),
+            )
+            def_pn = active_prof.get("default_product", "Wireless Headphones")
+
+            setup_tab_m, setup_tab_u = st.tabs(["Manual Setup", "Product URL"])
+            with setup_tab_m:
+                pn = st.text_input(
+                    "Product / Deal Name",
+                    value=def_pn,
+                    key=f"pn_{selected_pid}",
+                )
+                lp = st.number_input(
+                    "Listing / Target Price ($)",
+                    value=def_lp,
+                    min_value=1,
+                    key=f"lp_{selected_pid}",
+                )
+                ma = st.number_input(
+                    "BATNA Floor / Min Acceptable ($)",
+                    value=def_ma,
+                    min_value=1,
+                    max_value=max(1, int(lp)),
+                    key=f"ma_{selected_pid}",
+                )
+                if st.button(
+                    "Start / Reset Session",
+                    type="primary",
+                    width="stretch",
+                    key="start_reset_btn",
+                ):
+                    _start_session(lp, ma, pn, selected_pid)
+                    st.rerun()
+
+            with setup_tab_u:
+                url_in = st.text_input("Product URL", "", placeholder="https://…")
+                lp_ov = st.number_input(
+                    "Override Target Price ($, 0=auto)", value=0, min_value=0
+                )
+                if st.button("Fetch URL & Start", width="stretch"):
+                    with st.spinner("Scraping product metadata…"):
+                        info = scrape_product_url(url_in)
+                    if info.get("error"):
+                        st.warning(f"Scrape fallback: {info['error']}")
+                    pname = info.get("title") or def_pn
+                    ulp = (
+                        float(lp_ov)
+                        if lp_ov > 0
+                        else (
+                            float(info["price"])
+                            if info.get("price")
+                            else float(def_lp)
+                        )
+                    )
+                    uma = round(
+                        ulp * float(active_prof.get("batna_floor_ratio", 0.68)), 2
+                    )
+                    _start_session(ulp, uma, pname, selected_pid, product_info=info)
+                    st.rerun()
+
+    with ctrl_m:
         privacy_toggled = st.toggle(
             "🔒 Privacy Mode (Text-Only)",
             value=bool(st.session_state.privacy_mode),
@@ -724,98 +1066,28 @@ def render_app():
         )
         st.session_state.privacy_mode = privacy_toggled
         st.session_state.vision_bridge.set_privacy_mode(privacy_toggled)
-        if privacy_toggled:
-            st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+        st.session_state.copilot_runner.set_privacy_mode(privacy_toggled)
 
-        st.divider()
+    # Auto-initialize default session on first load or unstarted profile switch
+    if not st.session_state.started or (
+        profile_changed and st.session_state.agent.state.get("turn", 0) == 0
+    ):
+        _start_session(lp, ma, pn, selected_pid)
 
-        profile_keys = list(profiles.keys())
-        current_idx = (
-            profile_keys.index(st.session_state.profile_id)
-            if st.session_state.profile_id in profile_keys
-            else 0
+    with ctrl_r:
+        cur_state = st.session_state.agent.state
+        st.caption(
+            f"**Target:** `${cur_state['seller_price']:,.0f}` · "
+            f"**BATNA Floor:** `${cur_state['min_acceptable']:,.0f}` · "
+            f"**Concessions:** `{cur_state['total_concessions_made']}`"
         )
-        selected_pid = st.selectbox(
-            "Domain Profile",
-            options=profile_keys,
-            index=current_idx,
-            key="profile_selectbox",
-            format_func=lambda pid: profiles[pid].get("label", pid),
-        )
-        profile_changed = selected_pid != st.session_state.profile_id
-        st.session_state.profile_id = selected_pid
-        active_prof = get_profile(selected_pid)
-
-        st.caption(f"**Role Framing:** {active_prof.get('role_framing', '')}")
-        st.caption(f"**Tone Policy:** {active_prof.get('tone_policy', '')}")
-
-        def_lp = int(active_prof.get("default_listing_price", 200))
-        def_ma = max(
-            1, int(round(def_lp * float(active_prof.get("batna_floor_ratio", 0.60))))
-        )
-        def_pn = active_prof.get("default_product", "Wireless Headphones")
-
-        setup_tab_m, setup_tab_u = st.tabs(["📝 Manual", "🔗 Product URL"])
-        with setup_tab_m:
-            pn = st.text_input(
-                "Product / Deal Name",
-                value=def_pn,
-                key=f"pn_{selected_pid}",
-            )
-            lp = st.number_input(
-                "Listing / Target Price ($)",
-                value=def_lp,
-                min_value=1,
-                key=f"lp_{selected_pid}",
-            )
-            ma = st.number_input(
-                "BATNA Floor / Min Acceptable ($)",
-                value=def_ma,
-                min_value=1,
-                max_value=max(1, int(lp)),
-                key=f"ma_{selected_pid}",
-            )
-            if st.button(
-                "🚀 Start / Reset Session",
-                type="primary",
-                width="stretch",
-                key="start_reset_btn",
-            ):
-                _start_session(lp, ma, pn, selected_pid)
-                st.rerun()
-
-        with setup_tab_u:
-            url_in = st.text_input("Product URL", "", placeholder="https://…")
-            lp_ov = st.number_input(
-                "Override Target Price ($, 0=auto)", value=0, min_value=0
-            )
-            if st.button("🌐 Fetch URL & Start", width="stretch"):
-                with st.spinner("Scraping product metadata…"):
-                    info = scrape_product_url(url_in)
-                if info.get("error"):
-                    st.warning(f"Scrape fallback: {info['error']}")
-                pname = info.get("title") or def_pn
-                ulp = (
-                    float(lp_ov)
-                    if lp_ov > 0
-                    else (float(info["price"]) if info.get("price") else float(def_lp))
-                )
-                uma = round(ulp * float(active_prof.get("batna_floor_ratio", 0.68)), 2)
-                _start_session(ulp, uma, pname, selected_pid, product_info=info)
-                st.rerun()
-
-        # Auto-initialize default session on first load or unstarted profile switch
-        if not st.session_state.started or (
-            profile_changed and st.session_state.agent.state.get("turn", 0) == 0
-        ):
-            _start_session(lp, ma, pn, selected_pid)
 
     # ------------------------------------------------------------------
     # PROCESS PENDING CHAT TURN
     # ------------------------------------------------------------------
     _pending = st.session_state.get("pending_input")
     if _pending and st.session_state.get("started"):
-        with st.spinner("🧠 Evaluating affect fusion & PPO strategy..."):
+        with st.spinner("Evaluating affect fusion & PPO strategy…"):
             _text = _pending["text"]
             _priv = bool(_pending.get("privacy_mode", False))
             _face = (
@@ -844,7 +1116,7 @@ def render_app():
         st.session_state.fused_vec = _result["fused_vec"]
         st.session_state.bluff_score = _result["bluff_score"]
         st.session_state.last_debug = _result
-        st.session_state.coaching_recap = ""  # Invalidate cached recap after new turn
+        st.session_state.coaching_recap = ""
 
         latest_ev = _result.get("latest_event") or {}
         st.session_state.messages.append(
@@ -868,35 +1140,25 @@ def render_app():
         )
         st.session_state.pending_input = None
 
-    # ------------------------------------------------------------------
-    # HEADER & ACTIVE BADGES
-    # ------------------------------------------------------------------
     s = st.session_state.agent.state
     active_profile = st.session_state.agent.profile
 
-    title_col, badge_col = st.columns([3, 2])
-    with title_col:
-        st.title("🧠 ADAPT Negotiation & Coaching Assistant")
-        st.caption(
-            f"**Profile:** `{active_profile.get('label')}` • "
-            f"**Deal:** `{st.session_state.agent.product_name}` • "
-            "MediaPipe FaceLandmarker + ViT + DistilRoBERTa + PPO RL + Gemini 2.5 Flash"
+    with header_slot:
+        render_header(
+            active_mode=active_profile.get("label", "Marketplace Bargaining"),
+            privacy_mode=bool(st.session_state.privacy_mode),
+            deal_name=st.session_state.agent.product_name,
+            target_price=s["seller_price"],
         )
-    with badge_col:
-        with st.container(horizontal=True):
-            st.badge(f"Profile: {active_profile.get('label')}", color="blue")
-            if st.session_state.privacy_mode:
-                st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
-            else:
-                st.badge("📸 Multimodal Camera Enabled", color="green")
 
     # ------------------------------------------------------------------
-    # TWO-TAB WORKSPACE
+    # FLOATING PILL THREE-TAB WORKSPACE
     # ------------------------------------------------------------------
-    tab_live, tab_coach = st.tabs(
+    tab_live, tab_copilot, tab_coach = st.tabs(
         [
-            "💬 Tab 1 — Live Negotiation Assistant",
-            "📈 Tab 2 — Post-Session Coaching & Timeline",
+            "Live Negotiation Assistant",
+            "Live Call Co-Pilot",
+            "Post-Session Coaching & Timeline",
         ]
     )
 
@@ -907,12 +1169,20 @@ def render_app():
         col_left, col_right = st.columns([1.05, 0.95])
 
         with col_left:
-            # 1) Camera Feed (immediately disabled when Privacy Mode is ON)
+            # 1) Webcam Perception Card
             with st.container(border=True):
+                cam_h1, cam_h2 = st.columns([3, 2])
+                with cam_h1:
+                    st.markdown("#### Perception Feed")
+                with cam_h2:
+                    if st.session_state.privacy_mode:
+                        st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+                    else:
+                        st.badge("FaceLandmarker + ViT", color="blue")
+
                 if st.session_state.privacy_mode:
-                    st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
                     st.caption(
-                        "Camera processing is disabled. Affect fusion is locked to "
+                        "Camera perception is disabled. Affect fusion is running strictly on "
                         "**100% Text Semantics** (`w_vis = 0%`, `incongruence = 0%`)."
                     )
                 elif _is_live_webrtc_runtime():
@@ -933,11 +1203,11 @@ def render_app():
                         async_processing=True,
                     )
                 else:
-                    st.caption("📸 Camera stream inactive in headless test runner.")
+                    st.caption("Camera stream inactive in headless test runner.")
 
-            # 2) Live Negotiation Chat + Compact "Why this move?" Badges
+            # 2) Live Negotiation Chat Card
             with st.container(border=True):
-                st.markdown("#### 💬 Negotiation Dialogue")
+                st.markdown("#### Negotiation Dialogue")
                 chat_box = st.container(height=360)
                 with chat_box:
                     for msg in st.session_state.messages:
@@ -946,18 +1216,18 @@ def render_app():
 
                             if msg["role"] == "assistant":
                                 mod_label = (
-                                    "🔒 Text-Only"
+                                    "Text-Only"
                                     if msg.get("modality") == "text_only_fallback"
-                                    else "🔀 Multimodal"
+                                    else "Multimodal"
                                 )
                                 action_tag = msg.get("action", "stay_firm")
                                 spike_tag = (
-                                    " • ⚡ Frustration Spike De-escalation"
+                                    " · Frustration De-escalation"
                                     if msg.get("frustration_spike")
                                     else ""
                                 )
                                 bluff_tag = (
-                                    " • 🎭 Bluff Call"
+                                    " · Bluff Call"
                                     if msg.get("is_bluff")
                                     else ""
                                 )
@@ -967,11 +1237,17 @@ def render_app():
                                     expanded=False,
                                 ):
                                     if msg.get("rationale"):
-                                        st.caption(f"**Decision Rationale:** {msg['rationale']}")
+                                        st.caption(
+                                            f"**Decision Rationale:** {msg['rationale']}"
+                                        )
                                     if msg.get("event_note"):
-                                        st.caption(f"**Event Alignment:** {msg['event_note']}")
+                                        st.caption(
+                                            f"**Event Alignment:** {msg['event_note']}"
+                                        )
                                     if msg.get("coaching_hint"):
-                                        st.caption(f"💡 **Tactical Hint:** {msg['coaching_hint']}")
+                                        st.caption(
+                                            f"**Tactical Hint:** {msg['coaching_hint']}"
+                                        )
 
                                 if msg.get("deal_made"):
                                     agreed_val = (
@@ -979,20 +1255,26 @@ def render_app():
                                         if msg.get("agreed_price") is not None
                                         else s["seller_price"]
                                     )
-                                    st.success(
-                                        f"🎉 Deal Agreed at **${agreed_val:.2f}**!"
+                                    render_status_banner(
+                                        "deal",
+                                        f"Deal Agreed at ${agreed_val:,.2f}",
                                     )
                                 if msg.get("walkaway") and msg.get("reason"):
-                                    st.error(f"⚠️ Walk-away: {msg['reason']}")
+                                    render_status_banner(
+                                        "walk",
+                                        f"Walk-away triggered: {msg['reason']}",
+                                    )
 
                 if s.get("negotiation_over"):
                     if s.get("deal_made"):
-                        st.success(
-                            "🎉 Session complete — Deal closed! Open **Tab 2** for your Coaching Scorecard & Timeline."
+                        render_status_banner(
+                            "deal",
+                            "Session complete — Deal closed! Open Post-Session Coaching & Timeline for your Scorecard & Recap.",
                         )
                     else:
-                        st.warning(
-                            "⚠️ Session concluded — Assistant walked away to protect BATNA. Open **Tab 2** for Coaching Recap."
+                        render_status_banner(
+                            "walk",
+                            "Session concluded — Assistant walked away to protect BATNA. Open Post-Session Coaching & Timeline for your Recap.",
                         )
                 else:
                     user_input = st.chat_input(
@@ -1027,79 +1309,227 @@ def render_app():
             render_live_telemetry_panel()
 
     # ==================================================================
-    # TAB 2: POST-SESSION COACHING & TIMELINE
+    # TAB 2: LIVE CALL & MEETING CO-PILOT
     # ==================================================================
-    with tab_coach:
-        scorecard = compute_session_scorecard(s)
-
-        st.subheader("📊 Session Scorecard")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            "Deal Status",
-            scorecard["deal_status"],
-            f"{scorecard['turns']} turn(s)",
-            border=True,
-        )
-        m2.metric(
-            "Final / Current vs Target",
-            f"${scorecard['final_price']:.2f}",
-            (
-                f"Target ${scorecard['listing_price']:.0f} • "
-                f"BATNA ${scorecard['min_acceptable']:.0f}"
-            ),
-            border=True,
-        )
-        m3.metric(
-            "Total Concessions",
-            f"{scorecard['total_concessions']}",
-            f"{scorecard['batna_retention_pct']:.0f}% BATNA margin retained",
-            border=True,
-        )
-        m4.metric(
-            "Avg Visual Confidence",
-            f"{scorecard['avg_visual_confidence']:.0%}",
-            (
-                "Text-Only / Camera Off"
-                if scorecard["avg_visual_confidence"] < 0.01
-                else f"{scorecard['frustration_spikes']} spike(s) • {scorecard['bluff_alerts']} bluff(s)"
-            ),
-            border=True,
-        )
+    with tab_copilot:
+        copilot: MeetingCoPilot = st.session_state.copilot
+        runner: CoPilotCaptureRunner = st.session_state.copilot_runner
 
         with st.container(border=True):
-            st.markdown("#### 📈 Offer Trajectory & Affect Event Timeline")
+            c_src, c_reg, c_btn, c_rst = st.columns([1.4, 1.3, 0.9, 0.7])
+            with c_src:
+                src_mode = st.selectbox(
+                    "Capture Source",
+                    options=[
+                        "Screen Region (Zoom / Meet / Teams)",
+                        "Live Webcam (Self-Test)",
+                    ],
+                    key="copilot_source_select",
+                )
+            with c_reg:
+                region_preset = st.selectbox(
+                    "Screen Region Preset",
+                    options=list(SCREEN_REGION_PRESETS),
+                    index=list(SCREEN_REGION_PRESETS).index(
+                        st.session_state.copilot_region_preset
+                    ),
+                    disabled=(src_mode != "Screen Region (Zoom / Meet / Teams)"),
+                    key="copilot_preset_select",
+                )
+                st.session_state.copilot_region_preset = region_preset
+
+            custom_coords = None
+            if (
+                src_mode == "Screen Region (Zoom / Meet / Teams)"
+                and region_preset == "Custom Coordinates"
+            ):
+                cc1, cc2, cc3, cc4 = st.columns(4)
+                custom_coords = {
+                    "left": int(
+                        cc1.number_input("Left (px)", value=0, min_value=0, key="cp_left")
+                    ),
+                    "top": int(
+                        cc2.number_input("Top (px)", value=0, min_value=0, key="cp_top")
+                    ),
+                    "width": int(
+                        cc3.number_input("Width (px)", value=640, min_value=64, key="cp_w")
+                    ),
+                    "height": int(
+                        cc4.number_input("Height (px)", value=480, min_value=64, key="cp_h")
+                    ),
+                }
+
+            with c_btn:
+                st.write("")
+                if runner.is_running:
+                    if st.button(
+                        "Stop Capture",
+                        width="stretch",
+                        key="copilot_stop_btn",
+                    ):
+                        runner.stop()
+                        st.rerun()
+                else:
+                    if st.button(
+                        "Start Capture",
+                        type="primary",
+                        width="stretch",
+                        disabled=bool(st.session_state.privacy_mode),
+                        key="copilot_start_btn",
+                    ):
+                        if src_mode == "Screen Region (Zoom / Meet / Teams)":
+                            cap_src = ScreenCaptureSource(
+                                preset=region_preset,
+                                custom_region=custom_coords,
+                            )
+                        else:
+                            cap_src = VideoFileOrCamSource(source=0)
+
+                        def _ingest_telemetry(t: VisionTelemetry, cp=copilot):
+                            cp.update(
+                                affect_vec=t.emotion_vec,
+                                attention_score=t.attention_score,
+                                visual_confidence=t.confidence,
+                            )
+
+                        runner.start(source=cap_src, on_telemetry=_ingest_telemetry)
+                        st.rerun()
+
+            with c_rst:
+                st.write("")
+                if st.button("Reset Log", width="stretch", key="copilot_reset_btn"):
+                    copilot.reset()
+                    st.session_state.copilot_suggestion = ""
+                    st.rerun()
+
+        with st.container(border=True):
+            st.markdown("#### Anchor Meeting Moments")
+            moment_note = st.text_input(
+                "Optional context note or price figure",
+                value="",
+                placeholder="e.g., Quoted $1,200 annual tier / Buyer asked about Q3 rollout…",
+                key="copilot_moment_note",
+            )
+            mb1, mb2, mb3, mb4 = st.columns(4)
+            if mb1.button("💰 Pitched Price", width="stretch", key="moment_price_btn"):
+                copilot.log_topic_marker("Price Pitched", note=moment_note)
+                st.session_state.copilot_suggestion = ""
+            if mb2.button("📋 Explained Terms", width="stretch", key="moment_terms_btn"):
+                copilot.log_topic_marker("Terms/Timeline", note=moment_note)
+                st.session_state.copilot_suggestion = ""
+            if mb3.button("🚧 Objection Raised", width="stretch", key="moment_obj_btn"):
+                copilot.log_topic_marker("Objection", note=moment_note)
+                st.session_state.copilot_suggestion = ""
+            if mb4.button("🤝 Asking to Close", width="stretch", key="moment_close_btn"):
+                copilot.log_topic_marker("Closing", note=moment_note)
+                st.session_state.copilot_suggestion = ""
+
+        render_copilot_live_fragment()
+
+    # ==================================================================
+    # TAB 3: POST-SESSION COACHING & TIMELINE
+    # ==================================================================
+    with tab_coach:
+        with st.container(border=True):
+            top_sel_l, top_sel_r = st.columns([2, 2])
+            with top_sel_l:
+                st.markdown("#### Session Scorecard & Performance")
+            with top_sel_r:
+                session_view = st.segmented_control(
+                    "Select Session to Review",
+                    options=[
+                        "Practice Session (Tab 1)",
+                        "Live Call Co-Pilot (Tab 2)",
+                    ],
+                    default="Practice Session (Tab 1)",
+                    key="coaching_session_selector",
+                )
+
+            is_copilot_view = session_view == "Live Call Co-Pilot (Tab 2)"
+            target_state = (
+                st.session_state.copilot.to_coaching_state(
+                    listing_price=s["listing_price"],
+                    min_acceptable=s["min_acceptable"],
+                )
+                if is_copilot_view
+                else s
+            )
+            recap_state_key = (
+                "copilot_coaching_recap" if is_copilot_view else "coaching_recap"
+            )
+            scorecard = compute_session_scorecard(target_state)
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Session Status",
+                scorecard["deal_status"],
+                f"{scorecard['turns']} event/turn(s)",
+                border=True,
+            )
+            m2.metric(
+                "Final / Latest vs Target",
+                f"${scorecard['final_price']:.2f}",
+                (
+                    f"Target ${scorecard['listing_price']:.0f} · "
+                    f"BATNA ${scorecard['min_acceptable']:.0f}"
+                ),
+                border=True,
+            )
+            m3.metric(
+                "Price / Term Moves",
+                f"{scorecard['total_concessions']}",
+                f"{scorecard['batna_retention_pct']:.0f}% BATNA margin retained",
+                border=True,
+            )
+            m4.metric(
+                "Avg Visual Confidence",
+                f"{scorecard['avg_visual_confidence']:.0%}",
+                (
+                    "Text-Only / Camera Off"
+                    if scorecard["avg_visual_confidence"] < 0.01
+                    else f"{scorecard['frustration_spikes']} spike(s) · {scorecard['bluff_alerts']} bluff(s)"
+                ),
+                border=True,
+            )
+
+        with st.container(border=True):
+            st.markdown("#### Offer Trajectory & Affect Event Timeline")
             st.caption(
-                "Tracks Assistant Target ($) and Counterpart Offers ($) against Negative & Positive Affect (%), "
-                "highlighting post-move frustration spikes (⚡) and incongruence/bluff alerts (🎭)."
+                "Tracks Target & Mentioned Prices ($) against Negative & Positive Affect (%), "
+                "highlighting frustration spikes and incongruence/bluff alerts."
             )
             st.plotly_chart(
-                coaching_timeline_chart(s),
+                coaching_timeline_chart(target_state),
                 width="stretch",
+                theme=None,
                 config={"displayModeBar": False},
                 key="coaching_dual_axis_timeline",
             )
 
-            events = s.get("timeline_events") or []
+            events = target_state.get("timeline_events") or []
             if events:
-                with st.expander(f"📋 Turn-by-Turn Affect Event Log ({len(events)} turns)", expanded=False):
+                with st.expander(
+                    f"Event & Affect Log ({len(events)} entries)",
+                    expanded=False,
+                ):
                     for ev in events:
                         icon = "⚡" if ev.get("frustration_spike") else "•"
                         st.markdown(
-                            f"{icon} **Turn {ev.get('turn')}** "
-                            f"(`prev move: {ev.get('trigger_action') or 'opening'}`) — "
+                            f"{icon} **#{ev.get('turn')}** "
+                            f"(`{ev.get('trigger_action') or 'opening'}`) — "
                             f"{ev.get('event_note')}"
                         )
 
         with st.container(border=True):
             recap_hdr_l, recap_hdr_r = st.columns([3, 1])
             with recap_hdr_l:
-                st.markdown("#### 🎓 AI Negotiation Coaching Recap")
+                st.markdown("#### AI Negotiation Coaching Recap")
                 st.caption(
                     "Synthesizes 3 actionable takeaways from your price discipline, emotional pacing, and BATNA retention."
                 )
             with recap_hdr_r:
                 gen_clicked = st.button(
-                    "✨ Generate AI Coaching Recap",
+                    "Generate AI Coaching Recap",
                     type="primary",
                     width="stretch",
                     key="generate_recap_btn",
@@ -1107,21 +1537,48 @@ def render_app():
 
             if gen_clicked:
                 with st.spinner("Synthesizing 3 actionable coaching takeaways…"):
-                    st.session_state.coaching_recap = (
+                    st.session_state[recap_state_key] = (
                         st.session_state.agent.nlp.generate_coaching_recap(
-                            state=s,
+                            state=target_state,
                             profile=active_profile,
                             product_name=st.session_state.agent.product_name,
                         )
                     )
 
-            if st.session_state.coaching_recap:
-                st.markdown(st.session_state.coaching_recap)
+            if st.session_state.get(recap_state_key):
+                st.markdown(st.session_state[recap_state_key])
             else:
-                st.info(
-                    "Click **✨ Generate AI Coaching Recap** above after one or more negotiation turns "
+                st.caption(
+                    "Click **Generate AI Coaching Recap** above after one or more turns or meeting moments "
                     "to receive 3 tailored takeaways."
                 )
+
+    # ------------------------------------------------------------------
+    # BOTTOM GLASS FEATURE STRIP
+    # ------------------------------------------------------------------
+    snap_footer = st.session_state.vision_bridge.snapshot()
+    cp_rgb, cp_tel = st.session_state.copilot_runner.latest_snapshot()
+    active_fps = (
+        cp_tel.fps
+        if st.session_state.copilot_runner.is_running
+        else snap_footer.fps
+    )
+    active_conf = (
+        cp_tel.confidence
+        if st.session_state.copilot_runner.is_running
+        else snap_footer.confidence
+    )
+    footer_mod = (
+        "text_only_fallback"
+        if st.session_state.privacy_mode
+        else "multimodal"
+    )
+    render_feature_strip(
+        fps=active_fps,
+        confidence=active_conf,
+        modality=footer_mod,
+        profile=active_profile.get("label", "Marketplace Bargaining"),
+    )
 
 
 def _is_live_webrtc_runtime() -> bool:

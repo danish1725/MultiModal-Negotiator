@@ -28,6 +28,7 @@ from core.constants import (
     WA_STALL_N,
     _NEUTRAL_VEC,
 )
+from core.copilot import MEETING_TOPICS, NUDGE_PRIORITIES, MeetingCoPilot
 from core.fusion import (
     FIRM_ACTIONS,
     FRUSTRATION_SPIKE_THRESHOLD,
@@ -65,7 +66,10 @@ __all__ = [
     "IDX_SAD",
     "IDX_SUR",
     "MAX_VISION_WEIGHT",
+    "MEETING_TOPICS",
+    "MeetingCoPilot",
     "NLPEngine",
+    "NUDGE_PRIORITIES",
     "NUM_EMOTIONS",
     "RLNegotiationAgent",
     "SKIP_FRAMES",

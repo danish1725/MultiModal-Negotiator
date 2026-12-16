@@ -330,3 +330,91 @@ class NLPEngine:
             "Tie any final concession directly to an immediate close condition."
         )
         return f"{t1}\n{t2}\n{t3}"
+
+    def generate_live_suggestion(
+        self,
+        topic: str,
+        affect_summary: dict,
+        profile: Optional[dict] = None,
+        product_name: str = "the proposal",
+    ) -> str:
+        """
+        Generates a real-time 'What to Say Next' spoken line for Live Call Co-Pilot Mode
+        using Gemini 2.5 Flash, with a fast rule-based fallback when offline.
+        """
+        prof = profile or {}
+        clean_topic = (topic or affect_summary.get("topic") or "General").strip()
+        nudge_type = str(affect_summary.get("nudge_type", "steady_engagement"))
+        dom_emo = str(affect_summary.get("dominant_emotion", "Neutral"))
+        att_pct = float(affect_summary.get("attention_score", 0.0)) * 100.0
+        vc_pct = float(affect_summary.get("visual_confidence", 0.0)) * 100.0
+        note = str(affect_summary.get("note", "")).strip()
+        advice = str(affect_summary.get("nudge_advice", "")).strip()
+
+        if self.client is not None:
+            try:
+                note_clause = f' User context note: "{note}".' if note else ""
+                prompt = (
+                    f"{prof.get('role_framing', 'You are a skilled negotiator on a live video call.')} "
+                    f'Deal/Product: "{product_name}". Tone policy: {prof.get("tone_policy", "Consultative and concise.")} '
+                    f"Current call stage: {clean_topic}.{note_clause} "
+                    f"Counterparty non-verbal summary: dominant mood={dom_emo}, attention={att_pct:.0f}%, "
+                    f"visual confidence={vc_pct:.0f}%, active co-pilot alert={nudge_type}. "
+                    f"Tactical goal: {advice} "
+                    "Write 1-2 natural, ready-to-speak sentences the user can say out loud right now. "
+                    "Do not include markdown or quotation marks."
+                )
+                res = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                )
+                res_text = getattr(res, "text", None)
+                if res_text and res_text.strip():
+                    return res_text.strip().replace('"', "")
+            except Exception as exc:
+                logger.warning("Gemini live suggestion fallback triggered: %s", exc)
+
+        return self._fallback_live_suggestion(
+            topic=clean_topic,
+            nudge_type=nudge_type,
+            note=note,
+            product_name=product_name,
+        )
+
+    @staticmethod
+    def _fallback_live_suggestion(
+        topic: str,
+        nudge_type: str,
+        note: str,
+        product_name: str,
+    ) -> str:
+        ctx_ref = f" ({note})" if note else ""
+        if nudge_type == "frustration_spike":
+            return (
+                f"I want to make sure {product_name} genuinely works within your constraints{ctx_ref}—"
+                f"before locking numbers on {topic.lower()}, which part of the structure feels tightest on your side?"
+            )
+        if nudge_type == "attention_drop":
+            return (
+                f"To keep this super focused on what matters most to your team{ctx_ref}: "
+                f"if we align on {topic.lower()} today, what is the single #1 outcome you need from {product_name}?"
+            )
+        if nudge_type == "hesitation":
+            return (
+                f"It makes complete sense to scrutinize {topic.lower()}{ctx_ref}—"
+                f"would walking through our concrete deliverables and SLA guarantees on {product_name} help give you confidence here?"
+            )
+        if nudge_type == "receptive_window":
+            return (
+                f"It sounds like we have strong alignment on {topic.lower()} for {product_name}{ctx_ref}—"
+                "shall we go ahead and lock in these terms so we can kick off next steps?"
+            )
+        if nudge_type == "low_confidence":
+            return (
+                f"As we review {topic.lower()} for {product_name}{ctx_ref}, "
+                "how does this structure line up with your current priorities and timeline?"
+            )
+        return (
+            f"Looking at {topic.lower()} for {product_name}{ctx_ref}, "
+            "what adjustments, if any, would help you feel comfortable moving forward today?"
+        )

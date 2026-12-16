@@ -12,6 +12,13 @@ from perception.preprocess import (
     compute_lighting_quality,
     crop_and_align_face,
 )
+from perception.screen_capture import (
+    SCREEN_REGION_PRESETS,
+    CoPilotCaptureRunner,
+    ScreenCaptureSource,
+    VideoFileOrCamSource,
+    build_headless_demo_frame,
+)
 from perception.vision_pipeline import (
     DEFAULT_FACE_LANDMARKER_PATH,
     FACE_LANDMARKER_URL,
@@ -27,14 +34,19 @@ from perception.vision_pipeline import (
 )
 
 __all__ = [
+    "CoPilotCaptureRunner",
     "DEFAULT_FACE_LANDMARKER_PATH",
     "FACE_LANDMARKER_URL",
+    "SCREEN_REGION_PRESETS",
+    "ScreenCaptureSource",
     "TemporalEmotionSmoother",
+    "VideoFileOrCamSource",
     "VisionPerceptionPipeline",
     "VisionTelemetry",
     "_safe_vec",
     "apply_clahe_lab",
     "assess_frame_quality",
+    "build_headless_demo_frame",
     "classify_face_crop",
     "compute_attention_score",
     "compute_lighting_quality",

@@ -16,6 +16,7 @@ streamlit-webrtc
 opencv-python-headless
 av
 plotly
+mss
 
 # Generative AI & Parsing
 google-genai

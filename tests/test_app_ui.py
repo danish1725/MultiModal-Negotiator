@@ -69,8 +69,61 @@ def test_full_3_turn_streamlit_session_privacy_toggle_and_coaching_tab():
     assert state["deal_made"] is True
     assert state["negotiation_over"] is True
 
-    # Tab 2: Trigger "Generate AI Coaching Recap" button and verify 3 takeaways render
+    # Tab 2: Re-enable camera mode, exercise Start/Stop Capture, log moment & live suggestion
+    at.toggle(key="privacy_toggle").set_value(False).run(timeout=30)
+    assert not at.exception, f"Privacy untoggle exception: {at.exception}"
+    at.button(key="copilot_start_btn").click().run(timeout=30)
+    assert not at.exception, f"Co-Pilot start capture exception: {at.exception}"
+    at.button(key="copilot_stop_btn").click().run(timeout=30)
+    assert not at.exception, f"Co-Pilot stop capture exception: {at.exception}"
+
+    at.text_input(key="copilot_moment_note").set_value("Quoted $195 bundle").run(timeout=30)
+    assert not at.exception, f"Co-Pilot note exception: {at.exception}"
+    at.button(key="moment_price_btn").click().run(timeout=30)
+    assert not at.exception, f"Co-Pilot moment button exception: {at.exception}"
+    assert len(at.session_state["copilot"].meeting_events) >= 1
+
+    at.button(key="copilot_suggest_btn").click().run(timeout=30)
+    assert not at.exception, f"Co-Pilot live suggestion exception: {at.exception}"
+    assert len(at.session_state["copilot_suggestion"]) > 15
+
+    # Tab 3: Trigger "Generate AI Coaching Recap" for Practice Session, then switch to Live Call Co-Pilot
     at.button(key="generate_recap_btn").click().run(timeout=30)
     assert not at.exception, f"Coaching recap exception: {at.exception}"
     recap = at.session_state["coaching_recap"]
     assert "1." in recap and "2." in recap and "3." in recap
+
+    at.segmented_control(key="coaching_session_selector").set_value(
+        "Live Call Co-Pilot (Tab 2)"
+    ).run(timeout=30)
+    assert not at.exception, f"Tab 3 session selector exception: {at.exception}"
+    at.button(key="generate_recap_btn").click().run(timeout=30)
+    assert not at.exception, f"Co-Pilot coaching recap exception: {at.exception}"
+    cp_recap = at.session_state["copilot_coaching_recap"]
+    assert "1." in cp_recap and "2." in cp_recap and "3." in cp_recap
+
+    # Verify Frosted-Glass Navy/Cream/Coral stylesheet & components rendered via st.html
+    rendered_html = "\n".join(getattr(h, "body", "") or "" for h in at.get("html"))
+    assert "Plus+Jakarta+Sans" in rendered_html
+    assert "#14213D" in rendered_html
+    assert "#F4EDE0" in rendered_html
+    assert "#FF6B5B" in rendered_html
+    assert "adapt-header-wrap" in rendered_html
+    assert "adapt-nudge-card" in rendered_html
+    assert "adapt-feature-strip" in rendered_html
+
+
+def test_streamlit_config_toml_tokens():
+    import tomllib
+
+    cfg_path = os.path.join(WORKSPACE_DIR, ".streamlit", "config.toml")
+    assert os.path.exists(cfg_path)
+    with open(cfg_path, "rb") as f:
+        cfg = tomllib.load(f)
+    theme = cfg["theme"]
+    assert theme["base"] == "dark"
+    assert theme["primaryColor"] == "#FF6B5B"
+    assert theme["backgroundColor"] == "#14213D"
+    assert theme["secondaryBackgroundColor"] == "#1B2B4B"
+    assert theme["textColor"] == "#F4EDE0"
+    assert theme["font"] == "sans serif"
