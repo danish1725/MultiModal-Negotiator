@@ -16,7 +16,7 @@ if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
 from core.constants import ACTION_NAMES, _NEUTRAL_VEC
-from core.nlg import NLPEngine
+from core.nlg import NLPEngine, classify_intent
 from core.strategy import RLNegotiationAgent, compute_session_scorecard, load_profiles
 
 PHASE2_BRAIN_PATH = os.path.join(WORKSPACE_DIR, "phase2_brain.zip")
@@ -179,3 +179,117 @@ def test_session_scorecard_and_coaching_recap(rl_model, offline_nlp):
         product_name=agent.product_name,
     )
     assert "1." in recap and "2." in recap and "3." in recap
+
+
+def test_offline_greeting_question_and_offer_produce_distinct_natural_dialogue(rl_model, offline_nlp):
+    agent = RLNegotiationAgent(
+        rl_model=rl_model,
+        profile_id="ecommerce_marketplace",
+        nlp_engine=offline_nlp,
+    )
+    agent.reset(
+        listing_price=200.0,
+        min_acceptable=120.0,
+        product_name="Wireless Noise-Canceling Headphones",
+        profile_id="ecommerce_marketplace",
+    )
+    neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+
+    # Verify offline heuristic intent classification for all 3 turns
+    assert classify_intent("Hi", client=None) == "greeting"
+    assert classify_intent("Tell me more about the headphones", client=None) == "question"
+    assert classify_intent("I offer $150", client=None) == "price_offer"
+
+    res_greet = agent.process_message("Hi", neutral, neutral)
+    res_question = agent.process_message("Tell me more about the headphones", neutral, neutral)
+    res_offer = agent.process_message("I offer $150", neutral, neutral)
+
+    responses = [res_greet["response"], res_question["response"], res_offer["response"]]
+    assert len(set(responses)) == 3, f"Expected 3 distinct responses, got: {responses}"
+    assert offline_nlp.last_nlg_mode == "offline_fallback"
+    assert bool(offline_nlp.last_nlg_error)
+
+    # Greeting must be warm & non-robotic (no "I'm holding at $200.")
+    assert "holding at" not in res_greet["response"].lower()
+    assert "$200" in res_greet["response"]
+
+    # Question response must surface product quality/value details
+    assert "holding at" not in res_question["response"].lower()
+    assert any(
+        kw in res_question["response"].lower()
+        for kw in ("condition", "quality", "performance", "value", "details")
+    )
+
+    # Offer response must reference bargaining / target price while respecting BATNA
+    assert f"${agent.state['seller_price']:.0f}" in res_offer["response"]
+    assert agent.state["seller_price"] >= agent.state["min_acceptable"]
+    assert len(agent.state["chat_history"]) == 6
+
+
+def test_gemini_diagnostics_and_history_context_forwarding():
+    captured_prompts = []
+
+    class _MockResp:
+        def __init__(self, text: str):
+            self.text = text
+
+    class _MockModels:
+        def __init__(self):
+            self.fail_next = False
+
+        def generate_content(self, model: str, contents: str):
+            captured_prompts.append(contents)
+            if self.fail_next:
+                raise RuntimeError("Quota exceeded 429")
+            return _MockResp("Happy to share—these headphones have 30-hour battery life and are $200.")
+
+    class _MockClient:
+        def __init__(self):
+            self.models = _MockModels()
+
+    nlp = NLPEngine(api_key="")
+    nlp.client = _MockClient()
+    neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+
+    reply_ok = nlp.generate(
+        action=0,
+        face_vec=neutral,
+        fused_vec=neutral,
+        sp=200.0,
+        ctx={
+            "user_message": "Tell me more about the headphones",
+            "recent_history": [
+                {"role": "user", "text": "Hi"},
+                {"role": "assistant", "text": "Hi! Asking $200—what would you like to know?"},
+            ],
+            "turn": 2,
+            "product_name": "Wireless Headphones",
+            "intent": "question",
+            "listing_price": 200.0,
+        },
+    )
+    assert nlp.last_nlg_mode == "gemini"
+    assert nlp.last_nlg_error == ""
+    assert "$200" in reply_ok
+    assert "Tell me more about the headphones" in captured_prompts[-1]
+    assert "Recent conversation history" in captured_prompts[-1]
+
+    # Simulate Gemini API error -> logs warning, sets offline_fallback + exact error message
+    nlp.client.models.fail_next = True
+    reply_fb = nlp.generate(
+        action=0,
+        face_vec=neutral,
+        fused_vec=neutral,
+        sp=200.0,
+        ctx={
+            "user_message": "I offer $150",
+            "turn": 3,
+            "product_name": "Wireless Headphones",
+            "intent": "price_offer",
+            "buyer_offered": 150.0,
+            "listing_price": 200.0,
+        },
+    )
+    assert nlp.last_nlg_mode == "offline_fallback"
+    assert "RuntimeError: Quota exceeded 429" in nlp.last_nlg_error
+    assert "$200" in reply_fb

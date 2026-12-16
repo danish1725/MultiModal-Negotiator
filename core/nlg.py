@@ -20,22 +20,91 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 VALID_INTENTS = ("greeting", "question", "price_offer", "accept", "reject", "general")
+_PLACEHOLDER_KEYS = {"", "your_gemini_api_key_here", "your_api_key_here"}
 
 
-def _build_genai_client(api_key: Optional[str] = None):
-    key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
-        return None
+def _resolve_genai_client(api_key: Optional[str] = None, log_warnings: bool = True):
+    """
+    Resolves and initializes a `google.genai.Client`, returning `(client_or_none, error_reason)`.
+    Logs an explicit warning whenever `GEMINI_API_KEY` is missing, placeholder, or invalid at init.
+    """
+    raw = (
+        api_key
+        if api_key is not None
+        else os.environ.get("GEMINI_API_KEY", "")
+    )
+    key = str(raw).strip().strip('"').strip("'")
+    if key.lower() in _PLACEHOLDER_KEYS:
+        reason = (
+            "GEMINI_API_KEY is missing or empty"
+            if not key
+            else "GEMINI_API_KEY is set to placeholder text instead of a valid API key"
+        )
+        if log_warnings:
+            logger.warning("[NLPEngine] %s — running in offline_fallback mode.", reason)
+        return None, reason
+
     try:
         from google import genai
 
-        return genai.Client(api_key=key)
+        return genai.Client(api_key=key), ""
     except Exception as exc:
-        logger.warning("Unable to initialize google-genai Client: %s", exc)
-        return None
+        reason = f"{type(exc).__name__}: {exc}"
+        if log_warnings:
+            logger.warning(
+                "[NLPEngine] Unable to initialize google-genai Client (%s) — running in offline_fallback mode.",
+                reason,
+            )
+        return None, reason
+
+
+def _build_genai_client(api_key: Optional[str] = None):
+    client, _ = _resolve_genai_client(api_key=api_key, log_warnings=True)
+    return client
 
 
 _UNSET = object()
+
+
+def _heuristic_classify_intent(text: str) -> str:
+    """Deterministic offline intent classifier so greetings, questions, and offers work without an API key."""
+    if not text or not text.strip():
+        return "general"
+
+    cleaned = text.strip().lower()
+    if extract_price(text) is not None:
+        return "price_offer"
+
+    # Explicit non-negated deal acceptance (when no counter-price is attached)
+    if not re.search(r"\b(no|not|don'?t|cant|can'?t|never|won'?t)\b", cleaned):
+        if re.search(
+            r"\b(deal|agreed|i accept|accept that|i'?ll take it|let'?s do it|works for me|sold)\b",
+            cleaned,
+        ):
+            return "accept"
+
+    # Explicit rejection / pushback without a question
+    if "?" not in cleaned and re.search(
+        r"\b(no deal|too high|too expensive|too steep|way too much|forget it|not interested|i pass|no thanks|never mind)\b",
+        cleaned,
+    ):
+        return "reject"
+
+    # Product / terms / pricing questions (checked before greeting so "Hi, tell me more..." answers the question)
+    if "?" in cleaned or re.search(
+        r"\b(tell me|what|how|why|when|where|which|who|does it|do you|is it|is there|are there|can you explain|more info|more about|details|specs|specifications|features|condition|warranty|included|include|comes with|battery|quality|shipping|delivery|sla|lead time)\b",
+        cleaned,
+    ):
+        return "question"
+
+    # Pure conversational greetings / openers
+    if re.search(
+        r"^(hi|hello|hey|yo|good morning|good afternoon|good evening|greetings|howdy)\b",
+        cleaned,
+    ):
+        return "greeting"
+
+    return "general"
 
 
 def classify_intent(
@@ -46,23 +115,31 @@ def classify_intent(
     if not text or not text.strip():
         return "general"
 
-    active_client = _build_genai_client() if client is _UNSET else client
+    active_client = (
+        _resolve_genai_client(log_warnings=False)[0] if client is _UNSET else client
+    )
     if active_client is None:
-        return "general"
+        return _heuristic_classify_intent(text)
 
     try:
         prompt = (
-            "Classify into exactly one of "
+            "Classify the buyer/counterpart message into exactly one of "
             "[greeting,question,price_offer,accept,reject,general]. "
-            f'Message: "{text}". Reply with ONLY the intent word.'
+            "Use 'greeting' for pure hellos/openers, 'question' when asking about the product/terms/flexibility "
+            "without naming a price, and 'price_offer' whenever proposing a numeric dollar figure. "
+            f'Message: "{text}". Reply with ONLY the single intent word.'
         )
         resp = active_client.models.generate_content(model=model, contents=prompt)
         raw_text = getattr(resp, "text", None) or ""
         intent = raw_text.strip().lower()
-        return intent if intent in VALID_INTENTS else "general"
+        return intent if intent in VALID_INTENTS else _heuristic_classify_intent(text)
     except Exception as exc:
-        logger.warning("Gemini classify_intent fallback to 'general': %s", exc)
-        return "general"
+        logger.warning(
+            "[NLPEngine] Gemini classify_intent error (%s: %s) — falling back to heuristic intent.",
+            type(exc).__name__,
+            exc,
+        )
+        return _heuristic_classify_intent(text)
 
 
 def extract_price(text: str) -> Optional[float]:
@@ -90,7 +167,21 @@ def extract_price(text: str) -> Optional[float]:
 class NLPEngine:
     def __init__(self, api_key: Optional[str] = None, model: str = DEFAULT_GEMINI_MODEL):
         self.model = model
-        self.client = _build_genai_client(api_key=api_key)
+        self.client, self._init_error = _resolve_genai_client(
+            api_key=api_key, log_warnings=True
+        )
+        self._last_nlg_mode: str = (
+            "gemini" if self.client is not None else "offline_fallback"
+        )
+        self._last_nlg_error: str = self._init_error
+
+    @property
+    def last_nlg_mode(self) -> str:
+        return self._last_nlg_mode
+
+    @property
+    def last_nlg_error(self) -> str:
+        return self._last_nlg_error
 
     def generate(
         self,
@@ -102,11 +193,14 @@ class NLPEngine:
     ) -> str:
         name = ACTION_NAMES.get(action, "stay_firm")
         product = ctx.get("product_name", "the item")
-        lp = ctx.get("listing_price", sp)
+        lp = float(ctx.get("listing_price", sp))
         offered = ctx.get("buyer_offered")
         intent = ctx.get("intent", "general")
-        feats = ctx.get("key_features", [])
-        desc = ctx.get("description", "")
+        user_message = str(ctx.get("user_message") or "").strip()
+        recent_history = list(ctx.get("recent_history") or [])
+        turn = int(ctx.get("turn", 1))
+        feats = list(ctx.get("key_features") or [])
+        desc = str(ctx.get("description") or "").strip()
         profile = ctx.get("profile") or {}
         rationale = ctx.get("decision_rationale", "")
         active_modality = ctx.get("active_modality", "multimodal")
@@ -122,11 +216,16 @@ class NLPEngine:
 
         face_dom = EMOTION_NAMES[int(np.argmax(face_vec))]
         fused_dom = EMOTION_NAMES[int(np.argmax(fused_vec))]
-        feat_s = (
-            f"Features: {', '.join(feats[:3])}."
-            if feats
-            else (desc[:80] if desc else "")
-        )
+        if feats:
+            feat_s = f"Scraped product features: {', '.join(str(f) for f in feats[:4])}."
+        elif desc:
+            feat_s = f"Product description: {desc[:160]}."
+        else:
+            feat_s = (
+                "No scraped spec sheet provided (Manual Setup mode) — when answering product "
+                f'questions, use realistic, domain-appropriate value points matching "{product}".'
+            )
+
         off_s = f"${offered:.0f}" if offered is not None else "none"
         if active_modality == "text_only_fallback":
             affect_s = (
@@ -139,72 +238,226 @@ class NLPEngine:
                 f"overall fused mood: {fused_dom}."
             )
         deesc_s = (
-            f"De-escalation guidance: {deescalation_hint} "
+            f"De-escalation guidance: {deescalation_hint}\n"
             if deescalation_hint
             else ""
         )
 
+        hist_lines = []
+        for entry in recent_history[-6:]:
+            role = entry.get("role", "user")
+            speaker = counterpart if role == "user" else "You (Assistant)"
+            txt = str(entry.get("text") or "").strip()
+            if txt:
+                hist_lines.append(f"  {speaker}: {txt}")
+        history_block = (
+            "Recent conversation history (last turns):\n" + "\n".join(hist_lines)
+            if hist_lines
+            else "Recent conversation history: (opening exchange)"
+        )
+
+        if action == 4:
+            intent_directive = (
+                f"Execute move 'accept_deal': warmly confirm the agreement at exactly ${sp:.0f} "
+                f'for "{product}" and propose concrete next steps.'
+            )
+        elif action == 6:
+            intent_directive = (
+                "Execute move 'walk_away': politely decline and close out the negotiation "
+                "in character without agreeing to a below-floor price."
+            )
+        elif intent == "greeting":
+            intent_directive = (
+                f"The {counterpart.lower()} greeted you. Respond warmly in character (1-2 sentences), "
+                f'mention "{product}" and the asking price of ${sp:.0f} naturally, and ask what they '
+                f'are looking for or what questions they have. NEVER say stiff phrases like "I\'m holding at ${sp:.0f}."'
+            )
+        elif intent == "question":
+            intent_directive = (
+                f'Directly answer the {counterpart.lower()}\'s question ("{user_message}") about "{product}" '
+                "first using the product features/description (or realistic domain-appropriate value points "
+                f'for "{product}"), then tie smoothly back to your current price of ${sp:.0f}.'
+            )
+        else:
+            intent_directive = (
+                f"Execute negotiation move '{name}' at exact price ${sp:.0f} in direct response to "
+                f'"{user_message}", adapting your tone to their affect and any de-escalation guidance.'
+            )
+
         if self.client is not None:
             try:
                 prompt = (
-                    f"{role_framing} "
-                    f'Item/Offer: "{product}" (listed at ${lp:.0f}). '
-                    f"Tone policy: {tone_policy} "
-                    f"{counterpart} intent: {intent}. {counterpart} offer: {off_s}. "
-                    f"{affect_s} "
-                    f"Chosen negotiation move: {name}. "
-                    f"Reason for move: {rationale} "
-                    f"Tactical guidance: {coaching_hint} "
+                    f"{role_framing}\n"
+                    f'Item/Deal: "{product}" (original listing price: ${lp:.0f}, your mandatory price this turn: ${sp:.0f}).\n'
+                    f"Tone policy: {tone_policy}\n"
+                    f"{feat_s}\n"
+                    f"{history_block}\n"
+                    f'Current {counterpart} message (turn {turn}, intent={intent}, extracted_offer={off_s}): "{user_message}"\n'
+                    f"Affect & Strategy context: {affect_s} Chosen move: {name}. Rationale: {rationale} "
+                    f"Tactical hint: {coaching_hint}\n"
                     f"{deesc_s}"
-                    f"Your current target price: ${sp:.0f}. {feat_s} "
-                    f"Respond in 1-2 conversational sentences directly to the {counterpart.lower()}. "
-                    "Do not include markdown or quotes."
+                    "Rules:\n"
+                    f"1. {intent_directive}\n"
+                    "2. Maintain natural continuity with the recent conversation history and NEVER repeat the exact same sentence structure or phrasing as your previous reply.\n"
+                    f"3. Strictly obey the numeric target price ${sp:.0f} (unless walking away)—NEVER invent or offer any other price.\n"
+                    f"4. Reply in 1-2 natural conversational sentences directly to the {counterpart.lower()}, plain text only (no markdown bullets or surrounding quotes)."
                 )
                 res = self.client.models.generate_content(
                     model=self.model,
                     contents=prompt,
                 )
                 res_text = getattr(res, "text", None)
-                if res_text:
-                    return res_text.strip().replace('"', "")
+                if res_text and res_text.strip():
+                    self._last_nlg_mode = "gemini"
+                    self._last_nlg_error = ""
+                    return res_text.strip().strip('"')
+
+                self._last_nlg_mode = "offline_fallback"
+                self._last_nlg_error = "Gemini returned an empty text response"
+                logger.warning(
+                    "[NLPEngine] %s — falling back to offline template.",
+                    self._last_nlg_error,
+                )
             except Exception as exc:
-                logger.warning("NLPEngine Gemini fallback triggered: %s", exc)
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._last_nlg_mode = "offline_fallback"
+                self._last_nlg_error = err_msg
+                logger.warning(
+                    "[NLPEngine] Gemini generate_content failed (%s) — falling back to offline template.",
+                    err_msg,
+                )
+        else:
+            self._last_nlg_mode = "offline_fallback"
+            if not self._last_nlg_error:
+                self._last_nlg_error = self._init_error or "GEMINI_API_KEY is missing"
 
         return self._fallback_template(
-            action, sp, product, profile, deescalation_hint=deescalation_hint
+            action=action,
+            sp=sp,
+            product=product,
+            profile=profile,
+            deescalation_hint=deescalation_hint,
+            intent=intent,
+            turn=turn,
+            offered=offered,
+            feats=feats,
+            desc=desc,
         )
 
     @staticmethod
+    def _product_value_summary(
+        feats: list,
+        desc: str,
+        profile: dict,
+    ) -> str:
+        if feats:
+            return ", ".join(str(f).strip().rstrip(".") for f in feats[:3] if str(f).strip())
+        if desc:
+            snippet = desc.strip().rstrip(".")
+            return snippet[:110] + ("…" if len(snippet) > 110 else "")
+        pid = profile.get("id", "ecommerce_marketplace")
+        if pid == "sales_training":
+            return "guided enterprise onboarding, priority support, and measurable workflow ROI"
+        if pid == "b2b_procurement":
+            return "certified QA tolerances, dependable lead-time SLAs, and consistent batch reliability"
+        return "clean well-kept condition, dependable performance, and full ready-to-use quality"
+
+    @classmethod
     def _fallback_template(
+        cls,
         action: int,
         sp: float,
         product: str,
         profile: dict,
         deescalation_hint: str = "",
+        intent: str = "general",
+        turn: int = 1,
+        offered: Optional[float] = None,
+        feats: Optional[list] = None,
+        desc: str = "",
     ) -> str:
         pid = profile.get("id", "ecommerce_marketplace")
+        variant = max(int(turn) - 1, 0) % 3
         empathy_prefix = (
-            "I hear your concern and want to be fair— "
+            "I hear your concern and want to keep this constructive— "
             if deescalation_hint and action not in (4, 6)
             else ""
         )
+
+        # Terminal states take top priority
         if action == 4:
             if pid == "b2b_procurement":
                 return f"Agreed at ${sp:.0f} for {product}. Let's proceed with purchase-order confirmation."
             if pid == "sales_training":
                 return f"Glad we found alignment at ${sp:.0f} for {product}. Let's get your onboarding scheduled!"
             return f"Deal! I accept ${sp:.0f} for {product}. Pleasure doing business with you!"
+
         if action == 6:
             if pid == "b2b_procurement":
                 return "We cannot meet terms below our commercial threshold today, so we will respectfully pass."
             if pid == "sales_training":
                 return "It sounds like timing and budget aren't aligned right now, so let's pause here and reconnect later."
             return "I don't think we can find a mutually agreeable price today. I will have to pass."
+
+        # Non-offer conversational intents (greetings & product/terms questions)
+        if intent == "greeting" and offered is None:
+            greetings = (
+                f"Hi there! Thanks for reaching out about {product}—it's listed at ${sp:.0f}. Are you looking for specific details, or did you have an offer in mind?",
+                f"Hello! Glad {product} caught your eye (currently asking ${sp:.0f}). Happy to answer any questions or hear what budget you're working with.",
+                f"Hey, welcome! {product} is available at ${sp:.0f}—let me know what you'd like to know about it or where you'd like to start.",
+            )
+            return greetings[variant]
+
+        if intent == "question" and offered is None:
+            highlights = cls._product_value_summary(feats or [], desc, profile)
+            questions = (
+                f"Great question—{product} comes with {highlights}, which is why I have it at ${sp:.0f}. How does that fit what you're looking for?",
+                f"Happy to share more details: {product} offers {highlights}. At ${sp:.0f}, it represents strong value—what are your thoughts?",
+                f"To answer that directly, {product} delivers {highlights}, making ${sp:.0f} a very fair price point. Would you like to put an offer on the table?",
+            )
+            return questions[variant]
+
+        off_note = f" of ${offered:.0f}" if offered is not None else ""
+
         if action == 5:
-            return f"{empathy_prefix}I hear your pushback, but given the value of {product}, my price stands firm at ${sp:.0f}."
-        if action in (1, 2, 3):
-            return f"{empathy_prefix}To help us move forward on {product}, I can adjust my offer to ${sp:.0f}."
-        return f"{empathy_prefix}For {product}, I'm holding at ${sp:.0f}."
+            bluff_lines = (
+                f"{empathy_prefix}I hear the pushback{off_note}, though given comparable market value for {product}, I need to stay at ${sp:.0f}.",
+                f"{empathy_prefix}I understand you're pushing for a sharper deal{off_note}, but the quality behind {product} justifies ${sp:.0f}.",
+                f"{empathy_prefix}I appreciate tough bargaining{off_note}, yet {product} commands ${sp:.0f} based on its condition and demand.",
+            )
+            return bluff_lines[variant]
+
+        if action == 3:
+            counter_lines = (
+                f"{empathy_prefix}I appreciate your offer{off_note}—while I can't go that low on {product}, I can counter at ${sp:.0f}.",
+                f"{empathy_prefix}To keep momentum going on {product}, let me meet you closer with a counter-offer of ${sp:.0f}.",
+                f"{empathy_prefix}I'd like to make this work for both of us on {product}; how does ${sp:.0f} sound as a fair middle step?",
+            )
+            return counter_lines[variant]
+
+        if action in (1, 2):
+            concession_lines = (
+                f"{empathy_prefix}To help us bridge the gap on {product}, I can bring my price down to ${sp:.0f} if we can close smoothly.",
+                f"{empathy_prefix}Since you're negotiating seriously{off_note}, I'm willing to move to ${sp:.0f} for {product}—does that work on your end?",
+                f"{empathy_prefix}Let's find common ground on {product}: I can adjust my offer to ${sp:.0f} today.",
+            )
+            return concession_lines[variant]
+
+        # Action 0: stay_firm (3 distinct variations)
+        if offered is not None:
+            firm_with_offer = (
+                f"{empathy_prefix}I appreciate the ${offered:.0f} offer, though given the value of {product}, I'm staying at ${sp:.0f} for now.",
+                f"{empathy_prefix}Thanks for putting ${offered:.0f} on the table, but {product} is well worth ${sp:.0f}, so I need to stay firm there.",
+                f"{empathy_prefix}${offered:.0f} is tighter than I can do on {product}; my price remains ${sp:.0f}, though I'm open to a closer counter.",
+            )
+            return firm_with_offer[variant]
+
+        firm_no_offer = (
+            f"{empathy_prefix}Given what {product} brings to the table, my asking price stands at ${sp:.0f}—let me know what offer works for you.",
+            f"{empathy_prefix}Right now {product} is priced at ${sp:.0f} based on its quality and market value—where are you hoping to land?",
+            f"{empathy_prefix}I have {product} set at ${sp:.0f} at this stage; feel free to share a concrete number if you'd like to talk terms.",
+        )
+        return firm_no_offer[variant]
 
     def generate_coaching_recap(
         self,
@@ -258,9 +511,17 @@ class NLPEngine:
                 )
                 res_text = getattr(res, "text", None)
                 if res_text and res_text.strip():
+                    self._last_nlg_mode = "gemini"
+                    self._last_nlg_error = ""
                     return res_text.strip()
             except Exception as exc:
-                logger.warning("Gemini coaching recap fallback triggered: %s", exc)
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._last_nlg_mode = "offline_fallback"
+                self._last_nlg_error = err_msg
+                logger.warning(
+                    "[NLPEngine] Gemini coaching recap failed (%s) — using offline fallback.",
+                    err_msg,
+                )
 
         return self._fallback_coaching_recap(
             turns=turns,
@@ -370,9 +631,17 @@ class NLPEngine:
                 )
                 res_text = getattr(res, "text", None)
                 if res_text and res_text.strip():
+                    self._last_nlg_mode = "gemini"
+                    self._last_nlg_error = ""
                     return res_text.strip().replace('"', "")
             except Exception as exc:
-                logger.warning("Gemini live suggestion fallback triggered: %s", exc)
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._last_nlg_mode = "offline_fallback"
+                self._last_nlg_error = err_msg
+                logger.warning(
+                    "[NLPEngine] Gemini live suggestion failed (%s) — using offline fallback.",
+                    err_msg,
+                )
 
         return self._fallback_live_suggestion(
             topic=clean_topic,

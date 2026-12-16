@@ -147,6 +147,7 @@ class RLNegotiationAgent:
             "timeline_events": [],
             "vision_confidence_history": [],
             "turn_buyer_offers": [],
+            "chat_history": [],
         }
 
     def _get_observation(self, emotion_vec: np.ndarray, bluff_prob: float) -> np.ndarray:
@@ -232,6 +233,8 @@ class RLNegotiationAgent:
         intent: str,
         gap: float,
     ) -> int:
+        if intent == "greeting":
+            return 0
         if intent == "accept" or gap <= 0.01:
             return 4
         if bluff_score > 0.45 or intent == "question":
@@ -506,6 +509,15 @@ class RLNegotiationAgent:
                 else:
                     deal_reached = True
 
+            if (
+                intent in ("greeting", "general", "question")
+                and buyer_offered is None
+                and action in (1, 2, 3, 4)
+            ):
+                action = 0
+                deal_reached = False
+                guardrail_note = "Held anchor on non-offer turn"
+
         # Event-aligned frustration-spike soft de-escalation (strictly respecting BATNA)
         deescalation_hint = ""
         deescalation_note = None
@@ -584,12 +596,16 @@ class RLNegotiationAgent:
             else (deescalation_hint or base_coaching)
         )
 
+        recent_history = list(s["chat_history"][-6:])
         response = self.nlp.generate(
             action,
             face_arr,
             fused_arr,
             sp,
             {
+                "user_message": user_message,
+                "recent_history": recent_history,
+                "turn": s["turn"],
                 "product_name": self.product_name,
                 "intent": intent,
                 "buyer_offered": buyer_offered,
@@ -603,6 +619,8 @@ class RLNegotiationAgent:
                 "deescalation_hint": deescalation_hint,
             },
         )
+        s["chat_history"].append({"role": "user", "text": str(user_message)})
+        s["chat_history"].append({"role": "assistant", "text": str(response)})
         s["actions"].append(action)
 
         return {
@@ -610,6 +628,8 @@ class RLNegotiationAgent:
             "action_name": action_name,
             "decision_rationale": decision_rationale,
             "coaching_hint": coaching_hint,
+            "nlg_mode": self.nlp.last_nlg_mode,
+            "nlg_error": self.nlp.last_nlg_error,
             "agreed_price": sp if s.get("deal_made") else None,
             "face_vec": face_arr.tolist(),
             "fused_vec": fused_arr.tolist(),
