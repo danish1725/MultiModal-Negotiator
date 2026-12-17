@@ -16,6 +16,7 @@ from perception.preprocess import (
 from perception.screen_capture import (
     SCREEN_REGION_PRESETS,
     CoPilotCaptureRunner,
+    LocalCameraStreamRunner,
     ScreenCaptureSource,
     VideoFileOrCamSource,
     build_headless_demo_frame,
@@ -23,6 +24,7 @@ from perception.screen_capture import (
 from perception.vision_pipeline import (
     DEFAULT_FACE_LANDMARKER_PATH,
     FACE_LANDMARKER_URL,
+    RollingRateCounter,
     VisionPerceptionPipeline,
     VisionTelemetry,
     classify_face_crop,
@@ -38,6 +40,8 @@ __all__ = [
     "CoPilotCaptureRunner",
     "DEFAULT_FACE_LANDMARKER_PATH",
     "FACE_LANDMARKER_URL",
+    "LocalCameraStreamRunner",
+    "RollingRateCounter",
     "SCREEN_REGION_PRESETS",
     "ScreenCaptureSource",
     "TemporalEmotionSmoother",

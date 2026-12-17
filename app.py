@@ -7,9 +7,11 @@ Frosted-Glass Navy / Cream / Coral Streamlit UI wired to `ui/theme.py`,
 `perception/` (MediaPipe FaceLandmarker + CLAHE + ViT crop + mss capture).
 """
 
+from dataclasses import replace
 import logging
 import os
 import threading
+import time
 import warnings
 from typing import Optional
 
@@ -35,6 +37,7 @@ from core import (
     IDX_HAP,
     IDX_NEU,
     IDX_SUR,
+    LOCAL_CAPTURE,
     MeetingCoPilot,
     RLNegotiationAgent,
     VIT_ENDPOINT_URL,
@@ -54,6 +57,7 @@ from core import (
 )
 from perception import (
     CoPilotCaptureRunner,
+    LocalCameraStreamRunner,
     SCREEN_REGION_PRESETS,
     ScreenCaptureSource,
     VideoFileOrCamSource,
@@ -145,11 +149,18 @@ def get_copilot_vision_pipeline() -> VisionPerceptionPipeline:
     return VisionPerceptionPipeline(vision_pipe=vm_pipe)
 
 
+def _is_local_capture_enabled() -> bool:
+    raw = os.getenv("LOCAL_CAPTURE")
+    if raw is None:
+        return bool(LOCAL_CAPTURE)
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
 class VisionBridge:
     """
-    Thread-safe bridge between `streamlit-webrtc`'s background `video_frame_callback`
-    thread and Streamlit's `@st.fragment(run_every=1.0)` UI loop.
-    Never accesses `st.session_state` from the WebRTC worker thread.
+    Thread-safe bridge between `streamlit-webrtc`'s `queued_video_frames_callback`
+    (or `LOCAL_CAPTURE=1` thread) and Streamlit's `@st.fragment` UI loop.
+    Never accesses `st.session_state` or blocks on MediaPipe/ViT inside the callback.
     """
 
     def __init__(self, pipeline: VisionPerceptionPipeline):
@@ -157,17 +168,31 @@ class VisionBridge:
         self._lock = threading.Lock()
         self._privacy_mode = False
         self._telemetry = pipeline.latest_telemetry()
+        self._last_frame_ts: float = 0.0
 
     def set_privacy_mode(self, enabled: bool) -> None:
         with self._lock:
             self._privacy_mode = bool(enabled)
             if self._privacy_mode:
+                self._last_frame_ts = 0.0
                 self._telemetry = VisionTelemetry(
                     remote_mode=self._pipeline.remote_mode,
                     remote_online=self._pipeline.remote_online,
                 )
 
-    def process_video_frame(self, frame: av.VideoFrame) -> av.VideoFrame:
+    def ingest_telemetry(self, tel: VisionTelemetry, now: Optional[float] = None) -> None:
+        ts = time.perf_counter() if now is None else float(now)
+        with self._lock:
+            if not self._privacy_mode:
+                self._telemetry = tel
+                self._last_frame_ts = ts
+
+    def record_ui_refresh(self) -> float:
+        return self._pipeline.record_ui_refresh()
+
+    def process_video_frame(
+        self, frame: av.VideoFrame, arriving_count: int = 1
+    ) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
         img = cv2.flip(img, 1)
 
@@ -189,11 +214,16 @@ class VisionBridge:
             )
             return av.VideoFrame.from_ndarray(dark, format="bgr24")
 
-        annotated, tel = self._pipeline.process_frame(
-            img, draw_overlay=True, sync_vit=False
+        annotated, tel = self._pipeline.process_stream_frame_fast(
+            img,
+            arriving_count=arriving_count,
+            draw_overlay=True,
+            copy_frame=False,
         )
+        now = time.perf_counter()
         with self._lock:
             self._telemetry = tel
+            self._last_frame_ts = now
         return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     def snapshot(self) -> VisionTelemetry:
@@ -203,16 +233,42 @@ class VisionBridge:
                     remote_mode=self._pipeline.remote_mode,
                     remote_online=self._pipeline.remote_online,
                 )
+            if (
+                self._last_frame_ts > 0.0
+                and (time.perf_counter() - self._last_frame_ts) > 2.5
+            ):
+                return replace(
+                    self._telemetry,
+                    fps=0.0,
+                    capture_fps=0.0,
+                    pipeline_fps=0.0,
+                    vit_hz=0.0,
+                )
             return self._telemetry
 
 
 def make_video_frame_callback(bridge: VisionBridge):
-    """Creates a closure bound to `bridge` for `webrtc_streamer(video_frame_callback=...)`."""
+    """Single-frame callback closure bound to `bridge`."""
 
     def _callback(frame: av.VideoFrame) -> av.VideoFrame:
-        return bridge.process_video_frame(frame)
+        return bridge.process_video_frame(frame, arriving_count=1)
 
     return _callback
+
+
+def make_queued_video_frames_callback(bridge: VisionBridge):
+    """
+    Async `recv_queued` callback for `webrtc_streamer(queued_video_frames_callback=...)`:
+    skips any queued frame backlog straight to `frames[-1]` while counting all arriving frames.
+    """
+
+    async def _queued_callback(frames: list[av.VideoFrame]) -> list[av.VideoFrame]:
+        if not frames:
+            return []
+        out = bridge.process_video_frame(frames[-1], arriving_count=len(frames))
+        return [out]
+
+    return _queued_callback
 
 
 # ==============================================================================
@@ -668,17 +724,65 @@ def _start_session(
     st.session_state.coaching_recap = ""
 
 
+def _sync_webrtc_run_count(key: str = "adapt_webrtc_cam") -> None:
+    """
+    Keeps `streamlit-webrtc`'s `_last_rendered_run_count` synchronized across `@st.fragment`
+    ticks so fragment refreshes do not cause `webrtc_streamer` to reset `RTCPeerConnection`
+    on the next full-script chat turn.
+    """
+    ctx = st.session_state.get(key)
+    if ctx is not None and hasattr(ctx, "_last_rendered_run_count"):
+        try:
+            from streamlit_webrtc.session_info import (
+                get_script_run_count,
+                get_this_session_info,
+            )
+
+            sinfo = get_this_session_info()
+            if sinfo is not None:
+                ctx._last_rendered_run_count = get_script_run_count(sinfo)
+        except Exception as exc:
+            logger.debug("WebRTC run-count sync skipped: %s", exc)
+
+
+@st.fragment(run_every=0.125)
+def render_local_capture_preview_fragment() -> None:
+    """~8 Hz lightweight direct-OpenCV preview fragment used only when `LOCAL_CAPTURE=1`."""
+    _sync_webrtc_run_count()
+    local_runner: Optional[LocalCameraStreamRunner] = st.session_state.get(
+        "local_cam_runner"
+    )
+    if local_runner is None or not local_runner.is_running:
+        st.info("Click **Start Local Camera** above to begin direct OpenCV capture.")
+        return
+    rgb_preview, tel, disp_fps = local_runner.consume_preview()
+    if rgb_preview is not None:
+        st.image(rgb_preview, width="stretch")
+        st.caption(
+            f"Direct OpenCV (`CAP_DSHOW`) · Capture **{tel.capture_fps:.1f} FPS** · "
+            f"Preview **{disp_fps:.1f} FPS** · Pipeline **{tel.pipeline_fps:.1f} FPS**"
+        )
+    else:
+        st.caption("Warming up local OpenCV camera stream…")
+
+
 @st.fragment(run_every=1.0)
 def render_live_telemetry_panel() -> None:
     """
     Auto-refreshing 1 Hz telemetry panel isolated in a Streamlit fragment
     so live camera metrics, bars, and charts update smoothly without resetting chat input.
     """
+    _sync_webrtc_run_count()
     bridge: VisionBridge = st.session_state.vision_bridge
+    bridge.record_ui_refresh()
     priv: bool = bool(st.session_state.privacy_mode)
     tel: VisionTelemetry = bridge.snapshot()
     agent: RLNegotiationAgent = st.session_state.agent
     s = agent.state
+
+    cap_fps = tel.capture_fps if tel.capture_fps > 0.0 else tel.fps
+    pipe_fps = tel.pipeline_fps
+    vit_hz = tel.vit_hz
 
     live_face = _safe_vec(_NEUTRAL_VEC) if priv else _safe_vec(tel.emotion_vec)
     live_conf = 0.0 if priv else float(tel.confidence)
@@ -707,13 +811,19 @@ def render_live_telemetry_panel() -> None:
         hdr_l, hdr_r = st.columns([3, 2])
         with hdr_l:
             st.markdown("#### Live Multimodal Telemetry")
+            if not priv:
+                st.caption(
+                    f"Capture: **{cap_fps:.1f} FPS** · "
+                    f"Pipeline: **{pipe_fps:.1f} FPS** · "
+                    f"ViT: **{vit_hz:.2f} Hz**"
+                )
         with hdr_r:
             if priv:
                 st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
             elif tel.face_detected and live_conf >= 0.25:
-                st.badge(f"Multimodal · {tel.fps:.1f} FPS", color="green")
+                st.badge(f"Multimodal · {cap_fps:.1f} FPS", color="green")
             else:
-                st.badge(f"Text Fallback · {tel.fps:.1f} FPS", color="yellow")
+                st.badge(f"Text Fallback · {cap_fps:.1f} FPS", color="yellow")
 
             if tel.remote_mode and tel.remote_online:
                 st.badge("⚡ ViT: Colab T4 GPU", color="green")
@@ -727,8 +837,9 @@ def render_live_telemetry_panel() -> None:
         k2.metric("Target ($)", f"${s['seller_price']:.0f}", border=True)
         k3.metric("BATNA ($)", f"${s['min_acceptable']:.0f}", border=True)
         k4.metric(
-            "Vision FPS",
-            "OFF" if priv else f"{tel.fps:.1f}",
+            "Capture FPS",
+            "OFF" if priv else f"{cap_fps:.1f}",
+            None if priv else f"MP {pipe_fps:.1f} · ViT {vit_hz:.1f}Hz",
             border=True,
         )
 
@@ -802,14 +913,8 @@ def render_live_telemetry_panel() -> None:
         )
 
 
-@st.fragment(run_every=0.5)
-def render_copilot_live_fragment() -> None:
-    """
-    2 Hz real-time fragment for Tab 2 (Live Call Co-Pilot):
-    renders annotated counterparty HUD video feed, FPS/confidence badges,
-    glassmorphic Tactical Nudge Card (`render_nudge_card`), attention meter,
-    rolling affect trends, and 'Suggest What to Say Next'.
-    """
+def _render_copilot_body() -> None:
+    """Shared body for Tab 2 Co-Pilot; auto-polls at 2 Hz ONLY while capture is actively running."""
     runner: CoPilotCaptureRunner = st.session_state.copilot_runner
     copilot: MeetingCoPilot = st.session_state.copilot
     priv: bool = bool(st.session_state.privacy_mode)
@@ -928,6 +1033,17 @@ def render_copilot_live_fragment() -> None:
                         st.caption(f"• **#{ev['turn']}** — {ev['event_note']}")
 
 
+@st.fragment(run_every=0.5)
+def render_copilot_live_fragment() -> None:
+    _sync_webrtc_run_count()
+    _render_copilot_body()
+
+
+@st.fragment
+def render_copilot_idle_fragment() -> None:
+    _render_copilot_body()
+
+
 # ==============================================================================
 # MAIN STREAMLIT APPLICATION
 # ==============================================================================
@@ -956,6 +1072,7 @@ def render_app():
     _ss("coaching_recap", "")
     _ss("copilot_coaching_recap", "")
     _ss("vision_bridge", None)
+    _ss("local_cam_runner", None)
     _ss("copilot", None)
     _ss("copilot_runner", None)
     _ss("copilot_suggestion", "")
@@ -968,6 +1085,15 @@ def render_app():
 
     if st.session_state.vision_bridge is None:
         st.session_state.vision_bridge = VisionBridge(get_shared_vision_pipeline())
+
+    if _is_local_capture_enabled() and st.session_state.local_cam_runner is None:
+        st.session_state.local_cam_runner = LocalCameraStreamRunner(
+            get_shared_vision_pipeline(),
+            source=0,
+            target_fps=24.0,
+            preview_width=384,
+            on_telemetry=st.session_state.vision_bridge.ingest_telemetry,
+        )
 
     if st.session_state.copilot is None:
         st.session_state.copilot = MeetingCoPilot()
@@ -1089,6 +1215,8 @@ def render_app():
         st.session_state.privacy_mode = privacy_toggled
         st.session_state.vision_bridge.set_privacy_mode(privacy_toggled)
         st.session_state.copilot_runner.set_privacy_mode(privacy_toggled)
+        if st.session_state.local_cam_runner is not None:
+            st.session_state.local_cam_runner.set_privacy_mode(privacy_toggled)
 
     # Auto-initialize default session on first load or unstarted profile switch
     if not st.session_state.started or (
@@ -1199,6 +1327,8 @@ def render_app():
                 with cam_h2:
                     if st.session_state.privacy_mode:
                         st.badge("🔒 Privacy Mode (Text-Only)", color="orange")
+                    elif _is_local_capture_enabled():
+                        st.badge("Direct OpenCV (LOCAL_CAPTURE=1)", color="green")
                     else:
                         st.badge("FaceLandmarker + ViT", color="blue")
 
@@ -1207,18 +1337,41 @@ def render_app():
                         "Camera perception is disabled. Affect fusion is running strictly on "
                         "**100% Text Semantics** (`w_vis = 0%`, `incongruence = 0%`)."
                     )
+                elif _is_local_capture_enabled() and _is_live_webrtc_runtime():
+                    local_runner: LocalCameraStreamRunner = (
+                        st.session_state.local_cam_runner
+                    )
+                    lc_c1, lc_c2 = st.columns([1, 1])
+                    if not local_runner.is_running:
+                        if lc_c1.button(
+                            "Start Local Camera",
+                            type="primary",
+                            width="stretch",
+                            key="local_cam_start_btn",
+                        ):
+                            local_runner.start()
+                            st.rerun()
+                    else:
+                        if lc_c1.button(
+                            "Stop Local Camera",
+                            width="stretch",
+                            key="local_cam_stop_btn",
+                        ):
+                            local_runner.stop()
+                            st.rerun()
+                    render_local_capture_preview_fragment()
                 elif _is_live_webrtc_runtime():
                     webrtc_streamer(
                         key="adapt_webrtc_cam",
-                        video_frame_callback=make_video_frame_callback(
+                        queued_video_frames_callback=make_queued_video_frames_callback(
                             st.session_state.vision_bridge
                         ),
                         rtc_configuration=RTC_CONFIGURATION,
                         media_stream_constraints={
                             "video": {
-                                "width": {"ideal": 480, "max": 640},
-                                "height": {"ideal": 360, "max": 480},
-                                "frameRate": {"ideal": 15, "max": 20},
+                                "width": {"ideal": 480},
+                                "height": {"ideal": 360},
+                                "frameRate": {"ideal": 24},
                             },
                             "audio": False,
                         },
@@ -1446,7 +1599,10 @@ def render_app():
                 copilot.log_topic_marker("Closing", note=moment_note)
                 st.session_state.copilot_suggestion = ""
 
-        render_copilot_live_fragment()
+        if runner.is_running:
+            render_copilot_live_fragment()
+        else:
+            render_copilot_idle_fragment()
 
     # ==================================================================
     # TAB 3: POST-SESSION COACHING & TIMELINE

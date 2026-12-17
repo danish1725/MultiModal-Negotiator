@@ -35,6 +35,7 @@ from perception.preprocess import (
     downscale_for_analysis,
 )
 from perception.vision_pipeline import (
+    RollingRateCounter,
     VisionPerceptionPipeline,
     classify_face_crop,
     compute_attention_score,
@@ -459,5 +460,122 @@ def test_blank_vit_endpoint_url_stays_in_local_mode(monkeypatch):
         assert tel.remote_online is False
         assert tel.confidence > 0.5
         assert tel.dominant_emotion == "Happy"
+    finally:
+        pipeline.close()
+
+
+def test_rolling_fps_prunes_stale_pauses_and_logs_30_frame_stage_timings(monkeypatch):
+    pipeline = VisionPerceptionPipeline(
+        vision_pipe=lambda _img: [{"label": "neutral", "score": 1.0}],
+        vit_endpoint_url="",
+        enable_background_vit=True,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_detect_landmarks",
+        lambda _mp_img, use_video_mode=True: _build_fake_face_detection_result(),
+    )
+    try:
+        # Simulate a 3.0s initial camera startup stall followed by 25 FPS frames (40 ms apart)
+        pipeline._update_fps(10.0)
+        fps = 0.0
+        for idx in range(1, 20):
+            fps = pipeline._update_fps(13.0 + idx * 0.04)
+        # Because timestamps older than 1.5s are pruned, the 3s stall must not drag FPS down
+        assert fps == pytest.approx(25.0, abs=0.5)
+
+        frame = _build_well_lit_test_frame(384, 288)
+        for _ in range(30):
+            pipeline.process_frame(
+                frame, draw_overlay=True, sync_vit=False, copy_frame=True
+            )
+
+        timings = pipeline.latest_stage_timings()
+        for key in (
+            "fps",
+            "cb_interval_ms",
+            "preprocess_ms",
+            "detect_for_video_ms",
+            "hud_draw_ms",
+            "total_ms",
+        ):
+            assert key in timings
+            assert timings[key] >= 0.0
+    finally:
+        pipeline.close()
+
+
+def test_rolling_rate_counter_single_batched_low_hz_and_idle_decay():
+    counter = RollingRateCounter(window_seconds=2.0)
+
+    # 1) Initial 5s stall must be pruned once steady 24 FPS ticks arrive
+    counter.tick(1, now=0.0)
+    rate_24 = 0.0
+    for step in range(25):
+        rate_24 = counter.tick(1, now=5.0 + step * (1.0 / 24.0))
+    assert rate_24 == pytest.approx(24.0, abs=0.25)
+
+    # 2) Idle > window_seconds decays cleanly to 0.0
+    assert counter.rate(now=10.0) == 0.0
+
+    # 3) Batched `recv_queued` arrivals (3 frames every 0.125s -> 24.0 FPS)
+    counter.reset()
+    batched_rate = 0.0
+    for step in range(10):
+        batched_rate = counter.tick(count=3, now=20.0 + step * 0.125)
+    assert batched_rate == pytest.approx(24.0, abs=0.25)
+
+    # 4) Low-frequency ViT updates (0.40s interval -> 2.50 Hz)
+    vit_counter = RollingRateCounter(window_seconds=2.0)
+    vit_hz = 0.0
+    for step in range(5):
+        vit_hz = vit_counter.tick(1, now=30.0 + step * 0.40)
+    assert vit_hz == pytest.approx(2.50, abs=0.05)
+
+
+def test_decoupled_stream_callback_separates_capture_pipeline_vit_rates_and_skips_backlog(
+    monkeypatch,
+):
+    import asyncio
+    import time
+    import av
+    from app import VisionBridge, make_queued_video_frames_callback
+
+    pipeline = VisionPerceptionPipeline(
+        vision_pipe=lambda _img: [{"label": "happy", "score": 0.95}],
+        vit_endpoint_url="",
+        vit_min_interval_sec=0.25,
+        analysis_target_hz=12.0,
+        enable_background_vit=True,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_detect_landmarks",
+        lambda _mp_img, use_video_mode=True: _build_fake_face_detection_result(),
+    )
+    bridge = VisionBridge(pipeline)
+    queued_cb = make_queued_video_frames_callback(bridge)
+
+    try:
+        frame_bgr = _build_well_lit_test_frame(480, 360)
+        av_frame = av.VideoFrame.from_ndarray(frame_bgr, format="bgr24")
+
+        # Verify `recv_queued` skips a 4-frame backlog directly to newest frame (returns 1 frame)
+        out_batch = asyncio.run(queued_cb([av_frame, av_frame, av_frame, av_frame]))
+        assert len(out_batch) == 1
+        assert isinstance(out_batch[0], av.VideoFrame)
+
+        # Stream at ~25 FPS for ~0.9s and confirm capture_fps > pipeline_fps > vit_hz > 0
+        for _ in range(22):
+            bridge.process_video_frame(av_frame, arriving_count=1)
+            time.sleep(0.04)
+
+        snap = bridge.snapshot()
+        assert snap.face_detected is True
+        assert snap.dominant_emotion == "Happy"
+        assert snap.capture_fps >= 18.0
+        assert 4.0 <= snap.pipeline_fps <= 18.0
+        assert snap.capture_fps > snap.pipeline_fps
+        assert snap.vit_hz > 0.0
     finally:
         pipeline.close()

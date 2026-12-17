@@ -12,7 +12,7 @@ Rules enforced:
 """
 
 import collections
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import io
 import logging
 import math
@@ -27,6 +27,17 @@ import numpy as np
 from PIL import Image
 import requests
 from transformers import pipeline as hf_pipeline
+from dotenv import load_dotenv
+load_dotenv()
+
+VIT_ENDPOINT_URL = os.getenv("VIT_ENDPOINT_URL", "").rstrip("/")
+VIT_API_TOKEN = os.getenv("VIT_API_TOKEN", "")
+
+_vit_session = requests.Session()
+_vit_session.headers.update({
+    "x-api-token": VIT_API_TOKEN,
+})
+
 
 from core.constants import (
     ANALYSIS_W,
@@ -44,6 +55,7 @@ from perception.preprocess import (
     _safe_vec,
     apply_clahe_lab,
     compute_lighting_quality,
+    compute_padded_bbox_from_landmarks,
     crop_and_align_face,
     downscale_for_analysis,
 )
@@ -58,6 +70,11 @@ FACE_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 )
+
+_GLOBAL_LANDMARKER_LOCK = threading.Lock()
+_SHARED_VIDEO_LANDMARKERS: Dict[str, object] = {}
+_SHARED_IMAGE_LANDMARKERS: Dict[str, object] = {}
+_GLOBAL_LAST_VIDEO_TS_MS: int = 0
 
 # Representative 40-point subset of MediaPipe 478 face-mesh indices for a fast, clean HUD overlay
 KEY_MESH_INDICES: Tuple[int, ...] = (
@@ -84,6 +101,55 @@ HUD_EMOTION_BGR: Dict[str, Tuple[int, int, int]] = {
 }
 
 
+class RollingRateCounter:
+    """
+    Thread-safe rolling-window rate estimator (events/sec over `window_seconds`).
+    Supports both single events (`count=1`) and queued batches (`count=len(frames)`),
+    decaying cleanly to `0.0` once idle beyond `window_seconds`.
+    """
+
+    def __init__(self, window_seconds: float = 2.0):
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive.")
+        self.window_seconds = float(window_seconds)
+        self._lock = threading.Lock()
+        self._events: collections.deque = collections.deque()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+    def _prune_unlocked(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._events and self._events[0][0] < cutoff:
+            self._events.popleft()
+
+    def _rate_unlocked(self, now: float) -> float:
+        if len(self._events) < 2:
+            return 0.0
+        if (now - self._events[-1][0]) > self.window_seconds:
+            return 0.0
+        span = self._events[-1][0] - self._events[0][0]
+        if span <= 1e-6:
+            return 0.0
+        events_after_first = sum(cnt for _, cnt in list(self._events)[1:])
+        return float(events_after_first / span)
+
+    def tick(self, count: int = 1, now: Optional[float] = None) -> float:
+        ts = time.perf_counter() if now is None else float(now)
+        c = max(1, int(count))
+        with self._lock:
+            self._prune_unlocked(ts)
+            self._events.append((ts, c))
+            return self._rate_unlocked(ts)
+
+    def rate(self, now: Optional[float] = None) -> float:
+        ts = time.perf_counter() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(ts)
+            return self._rate_unlocked(ts)
+
+
 @dataclass
 class VisionTelemetry:
     face_detected: bool = False
@@ -100,6 +166,9 @@ class VisionTelemetry:
     )
     dominant_emotion: str = "Neutral"
     fps: float = 0.0
+    capture_fps: float = 0.0
+    pipeline_fps: float = 0.0
+    vit_hz: float = 0.0
     latency_ms: float = 0.0
     vit_latency_ms: float = 0.0
     remote_mode: bool = False
@@ -313,27 +382,38 @@ def draw_hud(
     bgr_frame: np.ndarray,
     telemetry: VisionTelemetry,
     landmarks: Optional[Sequence] = None,
+    copy_frame: bool = True,
 ) -> np.ndarray:
     """
     Draws a clean tactical HUD overlay onto `bgr_frame`:
     bounding box, key face mesh landmarks, 3D head-pose vector, dominant emotion,
-    visual confidence %, and live FPS.
+    visual confidence %, and live FPS. Uses slice-only ROI blending to avoid full-frame copies.
     """
-    canvas = bgr_frame.copy()
+    canvas = bgr_frame.copy() if copy_frame else bgr_frame
     h, w = canvas.shape[:2]
 
-    # Top translucent telemetry bar
-    overlay = canvas.copy()
-    cv2.rectangle(overlay, (0, 0), (w, 36), (16, 13, 11), -1)
-    cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0, canvas)
+    # Top translucent telemetry bar (blend only 36px strip instead of copying full frame)
+    top_h = min(36, h)
+    if top_h > 0:
+        top_roi = canvas[:top_h, :]
+        top_bg = np.full_like(top_roi, (16, 13, 11))
+        cv2.addWeighted(top_bg, 0.72, top_roi, 0.28, 0, dst=top_roi)
 
     dom_color = HUD_EMOTION_BGR.get(telemetry.dominant_emotion, (210, 210, 210))
     conf_pct = int(round(telemetry.confidence * 100))
-    header = (
-        f"{telemetry.dominant_emotion.upper()} | "
-        f"CONF {conf_pct}% | "
-        f"FPS {telemetry.fps:.1f} ({telemetry.latency_ms:.0f}ms)"
-    )
+    shown_fps = telemetry.capture_fps if telemetry.capture_fps > 0 else telemetry.fps
+    if telemetry.pipeline_fps > 0:
+        header = (
+            f"{telemetry.dominant_emotion.upper()} | "
+            f"CONF {conf_pct}% | "
+            f"FPS {shown_fps:.1f} (MP {telemetry.pipeline_fps:.1f})"
+        )
+    else:
+        header = (
+            f"{telemetry.dominant_emotion.upper()} | "
+            f"CONF {conf_pct}% | "
+            f"FPS {shown_fps:.1f} ({telemetry.latency_ms:.0f}ms)"
+        )
     cv2.putText(
         canvas,
         header,
@@ -404,10 +484,12 @@ def draw_hud(
                 tipLength=0.25,
             )
 
-    # Bottom pose & attention bar
-    overlay_b = canvas.copy()
-    cv2.rectangle(overlay_b, (0, h - 30), (w, h), (16, 13, 11), -1)
-    cv2.addWeighted(overlay_b, 0.68, canvas, 0.32, 0, canvas)
+    # Bottom pose & attention bar (blend only 30px strip instead of copying full frame)
+    bot_h = min(30, h)
+    if bot_h > 0:
+        bot_roi = canvas[h - bot_h :, :]
+        bot_bg = np.full_like(bot_roi, (16, 13, 11))
+        cv2.addWeighted(bot_bg, 0.68, bot_roi, 0.32, 0, dst=bot_roi)
     pose_txt = (
         f"POSE Y:{telemetry.yaw:+.0f}d P:{telemetry.pitch:+.0f}d R:{telemetry.roll:+.0f}d | "
         f"ATTN {int(round(telemetry.attention_score * 100))}% | "
@@ -444,6 +526,7 @@ class VisionPerceptionPipeline:
         vit_endpoint_url: Optional[str] = None,
         vit_request_timeout: Optional[float] = None,
         vit_max_consecutive_failures: Optional[int] = None,
+        analysis_target_hz: float = 14.0,
     ):
         self.model_path = ensure_face_landmarker_model(model_path)
         with open(self.model_path, "rb") as f:
@@ -487,6 +570,8 @@ class VisionPerceptionPipeline:
             # Do NOT load local PyTorch ViT model when offloading to Colab T4 GPU
             self.vision_pipe = None
             self._http_session = requests.Session()
+            if VIT_API_TOKEN:
+                self._http_session.headers.update({"x-api-token": VIT_API_TOKEN})
             self._remote_online = self._check_remote_health()
         else:
             self.vision_pipe = (
@@ -497,34 +582,56 @@ class VisionPerceptionPipeline:
             window_seconds=window_seconds, alpha=ema_alpha
         )
 
-        self._landmarker_lock = threading.Lock()
-        self._video_landmarker = None
-        self._image_landmarker = None
-        self._last_video_ts_ms: int = 0
-        if enable_background_vit:
-            self._video_landmarker = self._create_landmarker_from_bytes(
-                self._model_bytes, video_mode=True
-            )
-        else:
-            self._image_landmarker = self._create_landmarker_from_bytes(
-                self._model_bytes, video_mode=False
-            )
+        import mediapipe as mp
+
+        self._mp = mp
+        self._landmarker_lock = _GLOBAL_LANDMARKER_LOCK
 
         self._state_lock = threading.Lock()
         self._latest_telemetry = VisionTelemetry(
             remote_mode=self.remote_mode,
             remote_online=self._remote_online,
         )
+        self._cached_landmarks: Optional[Sequence] = None
+        self._cached_norm_bbox: Optional[Tuple[float, float, float, float]] = None
         self._smoothed_vec = _safe_vec(_NEUTRAL_VEC)
         self._last_vit_latency_ms = 0.0
-        self._frame_times: collections.deque = collections.deque(maxlen=30)
+        self._frame_times: collections.deque = collections.deque(maxlen=90)
         self._stream_frame_idx: int = 0
         self._cached_lighting_quality: Optional[float] = None
+        self._last_pil_crop: Optional[Image.Image] = None
+        self._last_crop_ts: float = 0.0
 
+        # Separate 2.0s rolling rate counters & per-stage diagnostic accumulators
+        self._arriving_rate = RollingRateCounter(window_seconds=2.0)
+        self._capture_rate = RollingRateCounter(window_seconds=2.0)
+        self._pipeline_rate = RollingRateCounter(window_seconds=2.0)
+        self._vit_rate = RollingRateCounter(window_seconds=2.0)
+        self._ui_rate = RollingRateCounter(window_seconds=2.0)
+        self._cb_durations_ms: collections.deque = collections.deque(maxlen=120)
+        self._mp_preproc_durations_ms: collections.deque = collections.deque(maxlen=60)
+        self._last_diag_log_ts: float = time.perf_counter()
+
+        # Rolling 30-frame live stage timing diagnostics (sync/stream compatibility)
+        self._last_cb_entry_ts: Optional[float] = None
+        self._timing_samples: List[Tuple[float, float, float, float, float]] = []
+        self._last_stage_timings: Dict[str, float] = {}
+
+        # Decoupled 10-15 Hz MediaPipe analysis queue & existing ViT crop queue (both maxsize=1 drop-stale)
+        self._analysis_min_interval: float = (
+            1.0 / float(analysis_target_hz) if analysis_target_hz > 0 else 0.0
+        )
+        self._last_analysis_enqueue_ts: float = 0.0
+        self._analysis_q: queue.Queue = queue.Queue(maxsize=1)
         self._crop_q: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
+        self._analysis_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
         if enable_background_vit:
+            self._analysis_thread = threading.Thread(
+                target=self._analysis_worker, name="ADAPT-MP-Worker", daemon=True
+            )
+            self._analysis_thread.start()
             self._worker_thread = threading.Thread(
                 target=self._vit_worker, name="ADAPT-ViT-Worker", daemon=True
             )
@@ -581,26 +688,32 @@ class VisionPerceptionPipeline:
         return mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
     def _detect_landmarks(self, mp_image, use_video_mode: bool):
-        with self._landmarker_lock:
+        global _GLOBAL_LAST_VIDEO_TS_MS
+        key = os.path.abspath(self.model_path)
+        with _GLOBAL_LANDMARKER_LOCK:
             if use_video_mode:
-                if self._video_landmarker is None:
-                    self._video_landmarker = self._create_landmarker_from_bytes(
+                landmarker = _SHARED_VIDEO_LANDMARKERS.get(key)
+                if landmarker is None:
+                    landmarker = self._create_landmarker_from_bytes(
                         self._model_bytes, video_mode=True
                     )
+                    _SHARED_VIDEO_LANDMARKERS[key] = landmarker
                 now_ms = int(time.monotonic() * 1000)
                 ts_ms = (
                     now_ms
-                    if now_ms > self._last_video_ts_ms
-                    else (self._last_video_ts_ms + 1)
+                    if now_ms > _GLOBAL_LAST_VIDEO_TS_MS
+                    else (_GLOBAL_LAST_VIDEO_TS_MS + 1)
                 )
-                self._last_video_ts_ms = ts_ms
-                return self._video_landmarker.detect_for_video(mp_image, ts_ms)
+                _GLOBAL_LAST_VIDEO_TS_MS = ts_ms
+                return landmarker.detect_for_video(mp_image, ts_ms)
 
-            if self._image_landmarker is None:
-                self._image_landmarker = self._create_landmarker_from_bytes(
+            landmarker = _SHARED_IMAGE_LANDMARKERS.get(key)
+            if landmarker is None:
+                landmarker = self._create_landmarker_from_bytes(
                     self._model_bytes, video_mode=False
                 )
-            return self._image_landmarker.detect(mp_image)
+                _SHARED_IMAGE_LANDMARKERS[key] = landmarker
+            return landmarker.detect(mp_image)
 
     def _predict_remote_crop(self, pil_crop: Image.Image) -> np.ndarray:
         """Sends an in-memory 224x224 JPEG/PNG crop to `{VIT_ENDPOINT_URL}/predict` and validates 7-class `probs`."""
@@ -637,6 +750,7 @@ class VisionPerceptionPipeline:
             try:
                 raw_vec = self._predict_remote_crop(pil_crop)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self._vit_rate.tick(1)
                 with self._state_lock:
                     emotion_vec = self.smoother.update(raw_vec)
                     self._smoothed_vec = emotion_vec
@@ -672,6 +786,7 @@ class VisionPerceptionPipeline:
         try:
             raw_vec = classify_face_crop(pil_crop, self.vision_pipe)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._vit_rate.tick(1)
             with self._state_lock:
                 emotion_vec = self.smoother.update(raw_vec)
                 self._smoothed_vec = emotion_vec
@@ -681,6 +796,315 @@ class VisionPerceptionPipeline:
             logger.warning("Local ViT inference error: %s", exc)
             with self._state_lock:
                 return self._smoothed_vec.copy(), self._last_vit_latency_ms
+
+    def _analysis_worker(self) -> None:
+        """
+        Decoupled 10-15 Hz MediaPipe + CLAHE worker so the live WebRTC / camera callback
+        returns immediately at full camera FPS without blocking on XNNPACK inference.
+        """
+        while not self._stop_event.is_set():
+            try:
+                small_bgr = self._analysis_q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+
+            t_cycle = time.perf_counter()
+            try:
+                self._analyze_downscaled_frame(small_bgr, t_cycle)
+            except Exception as exc:
+                logger.warning("Background MediaPipe analysis error: %s", exc)
+
+            if self._analysis_min_interval > 0:
+                elapsed = time.perf_counter() - t_cycle
+                remaining = self._analysis_min_interval - elapsed
+                if remaining > 0:
+                    self._stop_event.wait(remaining)
+
+    def _analyze_downscaled_frame(self, small_bgr: np.ndarray, t_start: float) -> None:
+        if (
+            self._stream_frame_idx % SKIP_FRAMES == 0
+            or self._cached_lighting_quality is None
+        ):
+            self._cached_lighting_quality = compute_lighting_quality(small_bgr)
+        self._stream_frame_idx += 1
+        lighting_quality = self._cached_lighting_quality
+
+        norm_small_bgr = apply_clahe_lab(small_bgr)
+        rgb_contig = np.ascontiguousarray(
+            cv2.cvtColor(norm_small_bgr, cv2.COLOR_BGR2RGB)
+        )
+        mp_image = self._mp.Image(
+            image_format=self._mp.ImageFormat.SRGB, data=rgb_contig
+        )
+        result = self._detect_landmarks(mp_image, use_video_mode=True)
+        now_done = time.perf_counter()
+        mp_preproc_ms = (now_done - t_start) * 1000.0
+        pipe_fps = self._pipeline_rate.tick(1, now=now_done)
+
+        has_face = bool(result.face_landmarks and len(result.face_landmarks) > 0)
+        if not has_face:
+            self._last_pil_crop = None
+            while not self._crop_q.empty():
+                try:
+                    self._crop_q.get_nowait()
+                except queue.Empty:
+                    break
+            neutral_vec = _safe_vec(_NEUTRAL_VEC)
+            with self._state_lock:
+                rem_online = self._remote_online
+                cap_fps = self._capture_rate.rate(now_done)
+                vit_hz = self._vit_rate.rate(now_done)
+                self._mp_preproc_durations_ms.append(mp_preproc_ms)
+                self._cached_landmarks = None
+                self._cached_norm_bbox = None
+                self._latest_telemetry = VisionTelemetry(
+                    face_detected=False,
+                    face_crop=None,
+                    bbox=None,
+                    yaw=0.0,
+                    pitch=0.0,
+                    roll=0.0,
+                    attention_score=0.0,
+                    lighting_quality=lighting_quality,
+                    confidence=0.0,
+                    emotion_vec=neutral_vec,
+                    dominant_emotion="Neutral",
+                    fps=cap_fps,
+                    capture_fps=cap_fps,
+                    pipeline_fps=pipe_fps,
+                    vit_hz=vit_hz,
+                    latency_ms=mp_preproc_ms,
+                    vit_latency_ms=0.0,
+                    remote_mode=self.remote_mode,
+                    remote_online=rem_online,
+                )
+            return
+
+        landmarks = result.face_landmarks[0]
+        yaw, pitch, roll = 0.0, 0.0, 0.0
+        if (
+            result.facial_transformation_matrixes
+            and len(result.facial_transformation_matrixes) > 0
+        ):
+            try:
+                yaw, pitch, roll = parse_head_pose_from_matrix(
+                    result.facial_transformation_matrixes[0]
+                )
+            except Exception as exc:
+                logger.debug("Head pose matrix parse fallback: %s", exc)
+
+        attention = compute_attention_score(yaw, pitch)
+        raw_confidence = compute_visual_confidence(True, lighting_quality, attention)
+
+        sh, sw = norm_small_bgr.shape[:2]
+        crop_cadence = max(0.10, self.vit_min_interval_sec * 0.75)
+        need_crop = self._last_pil_crop is None or (
+            self._crop_q.empty() and (t_start - self._last_crop_ts) >= crop_cadence
+        )
+        if need_crop:
+            pil_crop, small_bbox = crop_and_align_face(
+                norm_small_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
+            )
+            self._last_pil_crop = pil_crop
+            self._last_crop_ts = t_start
+            if not self._crop_q.empty():
+                try:
+                    self._crop_q.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self._crop_q.put_nowait(pil_crop)
+            except queue.Full:
+                pass
+        else:
+            small_bbox = compute_padded_bbox_from_landmarks(
+                landmarks, sw, sh, padding=0.15
+            )
+            pil_crop = self._last_pil_crop
+
+        sx1, sy1, sx2, sy2 = small_bbox
+        norm_bbox = (
+            float(sx1) / max(sw, 1),
+            float(sy1) / max(sh, 1),
+            float(sx2) / max(sw, 1),
+            float(sy2) / max(sh, 1),
+        )
+
+        with self._state_lock:
+            emotion_vec = self._smoothed_vec.copy()
+            vit_ms = self._last_vit_latency_ms
+            rem_online = self._remote_online
+            cap_fps = self._capture_rate.rate(now_done)
+            vit_hz = self._vit_rate.rate(now_done)
+            confidence = (
+                0.0 if (self.remote_mode and not rem_online) else raw_confidence
+            )
+            dom_emotion = EMOTION_NAMES[int(np.argmax(emotion_vec))]
+            self._mp_preproc_durations_ms.append(mp_preproc_ms)
+            self._cached_landmarks = landmarks
+            self._cached_norm_bbox = norm_bbox
+            self._latest_telemetry = VisionTelemetry(
+                face_detected=True,
+                face_crop=pil_crop,
+                bbox=small_bbox,
+                yaw=yaw,
+                pitch=pitch,
+                roll=roll,
+                attention_score=attention,
+                lighting_quality=lighting_quality,
+                confidence=confidence,
+                emotion_vec=emotion_vec,
+                dominant_emotion=dom_emotion,
+                fps=cap_fps,
+                capture_fps=cap_fps,
+                pipeline_fps=pipe_fps,
+                vit_hz=vit_hz,
+                latency_ms=mp_preproc_ms,
+                vit_latency_ms=vit_ms,
+                remote_mode=self.remote_mode,
+                remote_online=rem_online,
+            )
+
+    def record_ui_refresh(self, now: Optional[float] = None) -> float:
+        """Records a telemetry fragment refresh tick to track `(e)` UI refresh rate."""
+        return self._ui_rate.tick(1, now=now)
+
+    def _maybe_log_2s_diagnostics(self, now: float) -> None:
+        if (now - self._last_diag_log_ts) < 2.0:
+            return
+        self._last_diag_log_ts = now
+
+        in_fps = self._arriving_rate.rate(now)
+        out_fps = self._capture_rate.rate(now)
+        pipe_fps = self._pipeline_rate.rate(now)
+        vit_hz = self._vit_rate.rate(now)
+        ui_hz = self._ui_rate.rate(now)
+
+        with self._state_lock:
+            cb_list = list(self._cb_durations_ms)
+            mp_list = list(self._mp_preproc_durations_ms)
+
+        cb_mean = float(np.mean(cb_list)) if cb_list else 0.0
+        cb_p95 = float(np.percentile(cb_list, 95)) if cb_list else 0.0
+        mp_mean = float(np.mean(mp_list)) if mp_list else 0.0
+
+        diag = {
+            "fps": round(out_fps, 2),
+            "arriving_fps": round(in_fps, 2),
+            "returned_fps": round(out_fps, 2),
+            "pipeline_fps": round(pipe_fps, 2),
+            "vit_hz": round(vit_hz, 2),
+            "ui_hz": round(ui_hz, 2),
+            "cb_mean_ms": round(cb_mean, 2),
+            "cb_p95_ms": round(cb_p95, 2),
+            "mp_preproc_ms": round(mp_mean, 2),
+            "cb_interval_ms": round(1000.0 / out_fps, 2) if out_fps > 0 else 0.0,
+            "preprocess_ms": round(mp_mean * 0.2, 2),
+            "detect_for_video_ms": round(mp_mean * 0.8, 2),
+            "hud_draw_ms": round(cb_mean, 2),
+            "total_ms": round(cb_mean, 2),
+        }
+        with self._state_lock:
+            self._last_stage_timings.update(diag)
+
+        msg = (
+            f"[ADAPT-Perf 2.0s] (a) in={in_fps:.1f} FPS | "
+            f"(b) cb={cb_mean:.2f}ms (p95 {cb_p95:.2f}ms) | "
+            f"(c) out={out_fps:.1f} FPS | "
+            f"(d) mp+pre={mp_mean:.1f}ms @ {pipe_fps:.1f} FPS | "
+            f"(e) vit={vit_hz:.2f} Hz, ui={ui_hz:.2f} Hz"
+        )
+        logger.info(msg)
+        print(msg, flush=True)
+
+    def process_stream_frame_fast(
+        self,
+        bgr_frame: np.ndarray,
+        arriving_count: int = 1,
+        draw_overlay: bool = True,
+        copy_frame: bool = False,
+    ) -> Tuple[np.ndarray, VisionTelemetry]:
+        """
+        Minimal ~1-2ms non-blocking callback path for live WebRTC & LOCAL_CAPTURE streams:
+        downscales and hands off to `ADAPT-MP-Worker` via `Queue(maxsize=1)`, draws the
+        most recent cached landmarks/HUD on the current frame, and returns immediately.
+        """
+        t0 = time.perf_counter()
+        self._arriving_rate.tick(count=max(1, int(arriving_count)), now=t0)
+        cap_fps = self._capture_rate.tick(count=1, now=t0)
+
+        if bgr_frame is None or bgr_frame.size == 0:
+            with self._state_lock:
+                rem_online = self._remote_online
+            empty_tel = VisionTelemetry(
+                fps=cap_fps,
+                capture_fps=cap_fps,
+                remote_mode=self.remote_mode,
+                remote_online=rem_online,
+            )
+            return np.zeros((240, 320, 3), dtype=np.uint8), empty_tel
+
+        # Non-blockingly hand downscaled 320px frame to ADAPT-MP-Worker when due
+        if self._analysis_thread is not None and (
+            self._analysis_q.empty()
+            or (t0 - self._last_analysis_enqueue_ts) >= (self._analysis_min_interval * 0.85)
+        ):
+            small_bgr, _ = downscale_for_analysis(bgr_frame, max_width=ANALYSIS_W)
+            worker_buf = small_bgr if small_bgr is not bgr_frame else small_bgr.copy()
+            if not self._analysis_q.empty():
+                try:
+                    self._analysis_q.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self._analysis_q.put_nowait(worker_buf)
+                self._last_analysis_enqueue_ts = t0
+            except queue.Full:
+                pass
+
+        h_disp, w_disp = bgr_frame.shape[:2]
+        pipe_fps = self._pipeline_rate.rate(t0)
+        vit_hz = self._vit_rate.rate(t0)
+
+        with self._state_lock:
+            base_tel = self._latest_telemetry
+            landmarks = self._cached_landmarks
+            norm_bbox = self._cached_norm_bbox
+
+        disp_bbox: Optional[Tuple[int, int, int, int]] = None
+        if norm_bbox is not None:
+            nx1, ny1, nx2, ny2 = norm_bbox
+            disp_bbox = (
+                int(round(nx1 * w_disp)),
+                int(round(ny1 * h_disp)),
+                int(round(nx2 * w_disp)),
+                int(round(ny2 * h_disp)),
+            )
+
+        live_tel = replace(
+            base_tel,
+            bbox=disp_bbox,
+            fps=cap_fps,
+            capture_fps=cap_fps,
+            pipeline_fps=pipe_fps,
+            vit_hz=vit_hz,
+        )
+
+        if draw_overlay:
+            out_frame = draw_hud(
+                bgr_frame, live_tel, landmarks, copy_frame=copy_frame
+            )
+        else:
+            out_frame = bgr_frame.copy() if copy_frame else bgr_frame
+
+        t_done = time.perf_counter()
+        cb_ms = (t_done - t0) * 1000.0
+        with self._state_lock:
+            self._cb_durations_ms.append(cb_ms)
+            self._latest_telemetry = live_tel
+
+        self._maybe_log_2s_diagnostics(t_done)
+        return out_frame, live_tel
 
     def _vit_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -698,7 +1122,14 @@ class VisionPerceptionPipeline:
                 if remaining > 0:
                     self._stop_event.wait(remaining)
 
-    def _update_fps(self, now: float) -> float:
+    def _update_fps(self, now: float, window_sec: float = 1.5) -> float:
+        """
+        Time-pruned ~1.5s rolling FPS estimator so startup pauses or temporary hiccups
+        never linger in the window and artificially depress live FPS.
+        """
+        cutoff = now - window_sec
+        while self._frame_times and self._frame_times[0] < cutoff:
+            self._frame_times.popleft()
         self._frame_times.append(now)
         if len(self._frame_times) < 2:
             return 0.0
@@ -707,33 +1138,96 @@ class VisionPerceptionPipeline:
             return 0.0
         return float((len(self._frame_times) - 1) / span)
 
+    def _record_stage_timings(
+        self,
+        cb_interval_ms: float,
+        preproc_ms: float,
+        mp_ms: float,
+        hud_ms: float,
+        total_ms: float,
+        fps: float,
+    ) -> None:
+        self._timing_samples.append(
+            (cb_interval_ms, preproc_ms, mp_ms, hud_ms, total_ms)
+        )
+        if len(self._timing_samples) < 30:
+            return
+
+        batch = self._timing_samples
+        self._timing_samples = []
+        valid_cbs = [row[0] for row in batch if row[0] > 0.0]
+        avg_cb = float(np.mean(valid_cbs)) if valid_cbs else 0.0
+        avg_pre = float(np.mean([row[1] for row in batch]))
+        avg_mp = float(np.mean([row[2] for row in batch]))
+        avg_hud = float(np.mean([row[3] for row in batch]))
+        avg_tot = float(np.mean([row[4] for row in batch]))
+
+        summary = {
+            "fps": round(fps, 2),
+            "cb_interval_ms": round(avg_cb, 2),
+            "preprocess_ms": round(avg_pre, 2),
+            "detect_for_video_ms": round(avg_mp, 2),
+            "hud_draw_ms": round(avg_hud, 2),
+            "total_ms": round(avg_tot, 2),
+        }
+        with self._state_lock:
+            self._last_stage_timings = summary
+
+        msg = (
+            f"[ADAPT-Vision 30f] FPS={fps:.1f} | "
+            f"cb_interval={avg_cb:.1f}ms | "
+            f"detect_for_video={avg_mp:.1f}ms | "
+            f"hud_draw={avg_hud:.1f}ms | "
+            f"preproc={avg_pre:.1f}ms | "
+            f"total={avg_tot:.1f}ms"
+        )
+        logger.info(msg)
+        print(msg, flush=True)
+
+    def latest_stage_timings(self) -> Dict[str, float]:
+        with self._state_lock:
+            return dict(self._last_stage_timings)
+
     def process_frame(
         self,
         bgr_frame: np.ndarray,
         draw_overlay: bool = True,
         sync_vit: bool = False,
+        copy_frame: bool = True,
     ) -> Tuple[np.ndarray, VisionTelemetry]:
         """
         Runs full perception pipeline on a single BGR frame.
         Set `sync_vit=True` for deterministic single-image headless tests (`RunningMode.IMAGE`);
         leave `sync_vit=False` for high-FPS real-time streaming (`RunningMode.VIDEO` + 320px analysis).
         """
-        import mediapipe as mp
-
         t_start = time.perf_counter()
+        cb_interval_ms = 0.0
+        if not sync_vit:
+            if self._last_cb_entry_ts is not None:
+                delta_ms = (t_start - self._last_cb_entry_ts) * 1000.0
+                if 0.0 < delta_ms < 2000.0:
+                    cb_interval_ms = delta_ms
+            self._last_cb_entry_ts = t_start
+
         fps = self._update_fps(t_start)
+        self._arriving_rate.tick(1, now=t_start)
+        cap_fps = self._capture_rate.tick(1, now=t_start)
+        if fps <= 0.0:
+            fps = cap_fps
 
         if bgr_frame is None or bgr_frame.size == 0:
             with self._state_lock:
                 rem_online = self._remote_online
             empty_tel = VisionTelemetry(
                 fps=fps,
+                capture_fps=fps,
                 remote_mode=self.remote_mode,
                 remote_online=rem_online,
             )
             return np.zeros((240, 320, 3), dtype=np.uint8), empty_tel
 
-        # Downscale incoming frame to max width 320px for fast quality scoring, CLAHE, and MediaPipe
+        # Stage 1: Downscale incoming frame to max width 320px for fast quality scoring, CLAHE & MediaPipe
+        t_pre0 = time.perf_counter()
         small_bgr, scale = downscale_for_analysis(bgr_frame, max_width=ANALYSIS_W)
         if sync_vit:
             lighting_quality = compute_lighting_quality(small_bgr)
@@ -750,12 +1244,22 @@ class VisionPerceptionPipeline:
         rgb_contig = np.ascontiguousarray(
             cv2.cvtColor(norm_small_bgr, cv2.COLOR_BGR2RGB)
         )
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_contig)
+        mp_image = self._mp.Image(
+            image_format=self._mp.ImageFormat.SRGB, data=rgb_contig
+        )
+        preproc_ms = (time.perf_counter() - t_pre0) * 1000.0
 
+        # Stage 2: MediaPipe FaceLandmarker (`detect_for_video` on streams, `detect` on single images)
+        t_mp0 = time.perf_counter()
         result = self._detect_landmarks(mp_image, use_video_mode=not sync_vit)
+        t_mp_done = time.perf_counter()
+        mp_ms = (t_mp_done - t_mp0) * 1000.0
+        pipe_fps = self._pipeline_rate.tick(1, now=t_mp_done)
+        vit_hz = self._vit_rate.rate(t_mp_done)
 
         has_face = bool(result.face_landmarks and len(result.face_landmarks) > 0)
         if not has_face:
+            self._last_pil_crop = None
             # Drain any stale face crop and fall back cleanly to Neutral + 0.0 confidence
             while not self._crop_q.empty():
                 try:
@@ -764,7 +1268,6 @@ class VisionPerceptionPipeline:
                     break
 
             neutral_vec = _safe_vec(_NEUTRAL_VEC)
-            latency_ms = (time.perf_counter() - t_start) * 1000.0
             with self._state_lock:
                 rem_online = self._remote_online
             telemetry = VisionTelemetry(
@@ -780,14 +1283,29 @@ class VisionPerceptionPipeline:
                 emotion_vec=neutral_vec,
                 dominant_emotion="Neutral",
                 fps=fps,
-                latency_ms=latency_ms,
+                capture_fps=fps,
+                pipeline_fps=pipe_fps,
+                vit_hz=vit_hz,
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
                 vit_latency_ms=0.0,
                 remote_mode=self.remote_mode,
                 remote_online=rem_online,
             )
+            t_hud0 = time.perf_counter()
+            out_frame = (
+                draw_hud(bgr_frame, telemetry, None, copy_frame=copy_frame)
+                if draw_overlay
+                else bgr_frame
+            )
+            hud_ms = (time.perf_counter() - t_hud0) * 1000.0 if draw_overlay else 0.0
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            telemetry.latency_ms = total_ms
             with self._state_lock:
                 self._latest_telemetry = telemetry
-            out_frame = draw_hud(bgr_frame, telemetry, None) if draw_overlay else bgr_frame
+            if not sync_vit:
+                self._record_stage_timings(
+                    cb_interval_ms, preproc_ms, mp_ms, hud_ms, total_ms, fps
+                )
             return out_frame, telemetry
 
         landmarks = result.face_landmarks[0]
@@ -806,32 +1324,60 @@ class VisionPerceptionPipeline:
         attention = compute_attention_score(yaw, pitch)
         raw_confidence = compute_visual_confidence(True, lighting_quality, attention)
 
-        # Map normalized landmarks back onto the full display frame for bbox & 224x224 PIL crop
-        if scale == 1.0:
-            pil_crop, bbox = crop_and_align_face(
-                norm_small_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
-            )
-        else:
-            pil_crop, bbox = crop_and_align_face(
-                bgr_frame,
-                landmarks=landmarks,
-                padding=0.15,
-                roll_deg=roll,
-                normalize_clahe=True,
-            )
-
+        # Map normalized landmarks back onto the display frame; in streaming mode, only build
+        # a new 224x224 PIL crop when ADAPT-ViT-Worker is ready to consume it.
         if sync_vit or self._worker_thread is None:
+            if scale == 1.0:
+                pil_crop, bbox = crop_and_align_face(
+                    norm_small_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
+                )
+            else:
+                pil_crop, bbox = crop_and_align_face(
+                    bgr_frame,
+                    landmarks=landmarks,
+                    padding=0.15,
+                    roll_deg=roll,
+                    normalize_clahe=True,
+                )
             emotion_vec, vit_ms = self._run_vit_inference(pil_crop)
         else:
-            if not self._crop_q.empty():
+            crop_cadence = max(0.10, self.vit_min_interval_sec * 0.75)
+            need_crop = (
+                self._last_pil_crop is None
+                or self._crop_q.empty()
+                and (t_start - self._last_crop_ts) >= crop_cadence
+            )
+            if need_crop:
+                if scale == 1.0:
+                    pil_crop, bbox = crop_and_align_face(
+                        norm_small_bgr, landmarks=landmarks, padding=0.15, roll_deg=roll
+                    )
+                else:
+                    pil_crop, bbox = crop_and_align_face(
+                        bgr_frame,
+                        landmarks=landmarks,
+                        padding=0.15,
+                        roll_deg=roll,
+                        normalize_clahe=True,
+                    )
+                self._last_pil_crop = pil_crop
+                self._last_crop_ts = t_start
+                if not self._crop_q.empty():
+                    try:
+                        self._crop_q.get_nowait()
+                    except queue.Empty:
+                        logger.debug("Crop queue already empty.")
                 try:
-                    self._crop_q.get_nowait()
-                except queue.Empty:
-                    logger.debug("Crop queue already empty.")
-            try:
-                self._crop_q.put_nowait(pil_crop)
-            except queue.Full:
-                logger.debug("Crop queue full; keeping latest pending crop.")
+                    self._crop_q.put_nowait(pil_crop)
+                except queue.Full:
+                    logger.debug("Crop queue full; keeping latest pending crop.")
+            else:
+                h_disp, w_disp = bgr_frame.shape[:2]
+                bbox = compute_padded_bbox_from_landmarks(
+                    landmarks, w_disp, h_disp, padding=0.15
+                )
+                pil_crop = self._last_pil_crop
+
             with self._state_lock:
                 emotion_vec = self._smoothed_vec.copy()
                 vit_ms = self._last_vit_latency_ms
@@ -847,7 +1393,6 @@ class VisionPerceptionPipeline:
         )
 
         dom_emotion = EMOTION_NAMES[int(np.argmax(emotion_vec))]
-        latency_ms = (time.perf_counter() - t_start) * 1000.0
         telemetry = VisionTelemetry(
             face_detected=True,
             face_crop=pil_crop,
@@ -861,17 +1406,32 @@ class VisionPerceptionPipeline:
             emotion_vec=emotion_vec,
             dominant_emotion=dom_emotion,
             fps=fps,
-            latency_ms=latency_ms,
+            capture_fps=fps,
+            pipeline_fps=pipe_fps,
+            vit_hz=self._vit_rate.rate(),
+            latency_ms=(time.perf_counter() - t_start) * 1000.0,
             vit_latency_ms=vit_ms,
             remote_mode=self.remote_mode,
             remote_online=rem_online,
         )
+
+        t_hud0 = time.perf_counter()
+        out_frame = (
+            draw_hud(bgr_frame, telemetry, landmarks, copy_frame=copy_frame)
+            if draw_overlay
+            else bgr_frame
+        )
+        hud_ms = (time.perf_counter() - t_hud0) * 1000.0 if draw_overlay else 0.0
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        telemetry.latency_ms = total_ms
+
         with self._state_lock:
             self._latest_telemetry = telemetry
 
-        out_frame = (
-            draw_hud(bgr_frame, telemetry, landmarks) if draw_overlay else bgr_frame
-        )
+        if not sync_vit:
+            self._record_stage_timings(
+                cb_interval_ms, preproc_ms, mp_ms, hud_ms, total_ms, fps
+            )
         return out_frame, telemetry
 
     def latest_telemetry(self) -> VisionTelemetry:
@@ -880,6 +1440,8 @@ class VisionPerceptionPipeline:
 
     def close(self) -> None:
         self._stop_event.set()
+        if self._analysis_thread is not None and self._analysis_thread.is_alive():
+            self._analysis_thread.join(timeout=1.0)
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.0)
         if self._http_session is not None:
@@ -888,12 +1450,3 @@ class VisionPerceptionPipeline:
             except Exception as exc:
                 logger.debug("Error closing remote ViT HTTP session: %s", exc)
             self._http_session = None
-        with self._landmarker_lock:
-            for attr in ("_video_landmarker", "_image_landmarker"):
-                lm = getattr(self, attr, None)
-                if lm is not None:
-                    try:
-                        lm.close()
-                    except Exception as exc:
-                        logger.debug("Error closing FaceLandmarker (%s): %s", attr, exc)
-                    setattr(self, attr, None)

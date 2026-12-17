@@ -8,10 +8,14 @@ cleanly separated from `app.py`.
 """
 
 import html
+import os
+import re
 from typing import Any, Dict, Optional
 
 import plotly.graph_objects as go
 import streamlit as st
+
+from core.constants import LITE_UI
 
 # ==============================================================================
 # COLOR & DESIGN TOKENS
@@ -624,9 +628,98 @@ button[kind="secondary"]:hover:not(:disabled),
 """
 
 
-def inject_theme() -> None:
-    """Injects the ADAPT Frosted-Glass Navy/Cream/Coral stylesheet."""
-    st.html(_FROSTED_CSS)
+_LITE_UI_OVERRIDES = """
+/* LITE_UI=1: Flat semi-opaque Navy/Cream/Coral surfaces (zero backdrop-filter blur or animation cost) */
+*, *::before, *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transition: none !important;
+    animation: none !important;
+}
+
+.stApp {
+    background-color: #14213D !important;
+    background-image: linear-gradient(180deg, #0E182E 0%, #14213D 55%, #101B34 100%) !important;
+    background-attachment: scroll !important;
+}
+
+[data-baseweb="tab-list"] {
+    background: rgba(20, 33, 61, 0.92) !important;
+    box-shadow: none !important;
+}
+
+[data-testid="stVerticalBlockBorderWrapper"],
+div[data-testid="stLayoutWrapper"] > div[style*="border"],
+.adapt-header-wrap {
+    background: rgba(20, 33, 61, 0.90) !important;
+    box-shadow: none !important;
+}
+
+[data-testid="stMetric"] {
+    background: rgba(27, 43, 75, 0.88) !important;
+    box-shadow: none !important;
+}
+
+button[kind="primary"],
+[data-testid="stBaseButton-primary"] {
+    box-shadow: none !important;
+}
+
+button[kind="primary"]:hover:not(:disabled),
+[data-testid="stBaseButton-primary"]:hover:not(:disabled) {
+    transform: none !important;
+    box-shadow: none !important;
+}
+
+button[kind="secondary"],
+[data-testid="stBaseButton-secondary"],
+[data-testid="stPopoverButton"] {
+    background: rgba(27, 43, 75, 0.85) !important;
+}
+
+[data-testid="stPopoverBody"] {
+    background: rgba(16, 27, 52, 0.98) !important;
+    box-shadow: 0 6px 16px rgba(4, 9, 20, 0.45) !important;
+}
+
+.adapt-nudge-card,
+.adapt-feature-strip {
+    background: rgba(14, 24, 46, 0.88) !important;
+    box-shadow: none !important;
+}
+"""
+
+
+def is_lite_ui_enabled(lite_ui: Optional[bool] = None) -> bool:
+    """Returns True when `LITE_UI=1` is active via explicit argument or environment."""
+    if lite_ui is not None:
+        return bool(lite_ui)
+    raw = os.getenv("LITE_UI")
+    if raw is None:
+        return bool(LITE_UI)
+    return raw.strip().lower() in ("1", "true", "yes")
+
+
+def build_theme_css(lite_ui: Optional[bool] = None) -> str:
+    """
+    Returns the full ADAPT stylesheet. When `LITE_UI=1`, strips all `backdrop-filter: blur(...)`
+    declarations and applies flat semi-opaque card overrides without altering the Navy/Cream/Coral palette.
+    """
+    if not is_lite_ui_enabled(lite_ui):
+        return _FROSTED_CSS
+
+    stripped = re.sub(
+        r"^\s*(?:-webkit-)?backdrop-filter:\s*blur\([^)]*\)\s*!important;\s*$|^\s*(?:-webkit-)?backdrop-filter:\s*blur\([^)]*\);\s*$",
+        "",
+        _FROSTED_CSS,
+        flags=re.MULTILINE,
+    )
+    return stripped.replace("</style>", f"{_LITE_UI_OVERRIDES}\n</style>")
+
+
+def inject_theme(lite_ui: Optional[bool] = None) -> None:
+    """Injects the ADAPT Navy/Cream/Coral stylesheet (Frosted-Glass default, or flat semi-opaque when `LITE_UI=1`)."""
+    st.html(build_theme_css(lite_ui=lite_ui))
 
 
 # ==============================================================================

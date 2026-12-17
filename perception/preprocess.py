@@ -67,11 +67,9 @@ def apply_clahe_lab(
         raise ValueError(f"Expected 3-channel BGR image, got shape {bgr_frame.shape}.")
 
     lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
-    l_chan, a_chan, b_chan = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=tile_grid_size)
-    l_eq = clahe.apply(l_chan)
-    merged = cv2.merge((l_eq, a_chan, b_chan))
-    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
 def assess_frame_quality(bgr_frame: np.ndarray) -> dict:
@@ -128,17 +126,60 @@ def _extract_xy_points(
     landmarks: Sequence, frame_w: int, frame_h: int
 ) -> np.ndarray:
     """Converts normalized MediaPipe landmarks or pixel (x, y) pairs to pixel coords."""
+    if not landmarks:
+        return np.empty((0, 2), dtype="float32")
+    first = landmarks[0]
+    if hasattr(first, "x") and hasattr(first, "y"):
+        pts = [(lm.x * frame_w, lm.y * frame_h) for lm in landmarks]
+        return np.asarray(pts, dtype="float32")
+
     pts = []
     for lm in landmarks:
-        if hasattr(lm, "x") and hasattr(lm, "y"):
-            pts.append((float(lm.x) * frame_w, float(lm.y) * frame_h))
+        x_val, y_val = float(lm[0]), float(lm[1])
+        if 0.0 <= x_val <= 1.05 and 0.0 <= y_val <= 1.05:
+            pts.append((x_val * frame_w, y_val * frame_h))
         else:
-            x_val, y_val = float(lm[0]), float(lm[1])
-            if 0.0 <= x_val <= 1.05 and 0.0 <= y_val <= 1.05:
-                pts.append((x_val * frame_w, y_val * frame_h))
-            else:
-                pts.append((x_val, y_val))
+            pts.append((x_val, y_val))
     return np.asarray(pts, dtype="float32")
+
+
+def compute_padded_bbox_from_landmarks(
+    landmarks: Sequence,
+    frame_w: int,
+    frame_h: int,
+    padding: float = 0.15,
+) -> Tuple[int, int, int, int]:
+    """
+    Computes the 15%-padded display-frame `(x1, y1, x2, y2)` bounding box directly
+    from normalized MediaPipe landmarks without image warping or PIL conversion.
+    """
+    if not landmarks:
+        return (0, 0, min(1, frame_w), min(1, frame_h))
+    first = landmarks[0]
+    if hasattr(first, "x") and hasattr(first, "y"):
+        xs = [lm.x for lm in landmarks]
+        ys = [lm.y for lm in landmarks]
+        rx1, rx2 = float(min(xs)) * frame_w, float(max(xs)) * frame_w
+        ry1, ry2 = float(min(ys)) * frame_h, float(max(ys)) * frame_h
+    else:
+        pts = _extract_xy_points(landmarks, frame_w, frame_h)
+        rx1, ry1 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
+        rx2, ry2 = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
+
+    box_w = max(rx2 - rx1, 2.0)
+    box_h = max(ry2 - ry1, 2.0)
+    pad_x = box_w * float(padding)
+    pad_y = box_h * float(padding)
+
+    x1 = max(0, int(math.floor(rx1 - pad_x)))
+    y1 = max(0, int(math.floor(ry1 - pad_y)))
+    x2 = min(frame_w, int(math.ceil(rx2 + pad_x)))
+    y2 = min(frame_h, int(math.ceil(ry2 + pad_y)))
+    if x2 <= x1:
+        x2 = min(frame_w, x1 + 1)
+    if y2 <= y1:
+        y2 = min(frame_h, y1 + 1)
+    return (x1, y1, x2, y2)
 
 
 def crop_and_align_face(
@@ -194,20 +235,27 @@ def crop_and_align_face(
     if y2 <= y1:
         y2 = min(h, y1 + 1)
 
-    working = bgr_frame
+    crop_bgr = bgr_frame[y1:y2, x1:x2]
     if roll_deg is not None and 1.5 < abs(float(roll_deg)) < 60.0:
-        cx = 0.5 * (x1 + x2)
-        cy = 0.5 * (y1 + y2)
-        rot_mat = cv2.getRotationMatrix2D((cx, cy), float(roll_deg), 1.0)
-        working = cv2.warpAffine(
-            bgr_frame,
+        # Rotate only a local margin around the face ROI instead of warping the entire frame
+        margin = int(math.ceil(0.45 * max(x2 - x1, y2 - y1)))
+        wx1 = max(0, x1 - margin)
+        wy1 = max(0, y1 - margin)
+        wx2 = min(w, x2 + margin)
+        wy2 = min(h, y2 + margin)
+        sub_bgr = bgr_frame[wy1:wy2, wx1:wx2]
+        sh, sw = sub_bgr.shape[:2]
+        local_cx = 0.5 * ((x1 - wx1) + (x2 - wx1))
+        local_cy = 0.5 * ((y1 - wy1) + (y2 - wy1))
+        rot_mat = cv2.getRotationMatrix2D((local_cx, local_cy), float(roll_deg), 1.0)
+        warped_sub = cv2.warpAffine(
+            sub_bgr,
             rot_mat,
-            (w, h),
+            (sw, sh),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REPLICATE,
         )
-
-    crop_bgr = working[y1:y2, x1:x2]
+        crop_bgr = warped_sub[y1 - wy1 : y2 - wy1, x1 - wx1 : x2 - wx1]
     if normalize_clahe and crop_bgr.size > 0:
         crop_bgr = apply_clahe_lab(crop_bgr)
     crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)

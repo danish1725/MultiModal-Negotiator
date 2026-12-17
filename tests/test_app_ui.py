@@ -127,3 +127,40 @@ def test_streamlit_config_toml_tokens():
     assert theme["secondaryBackgroundColor"] == "#1B2B4B"
     assert theme["textColor"] == "#F4EDE0"
     assert theme["font"] == "sans serif"
+
+
+def test_lite_ui_flag_disables_backdrop_blur_and_preserves_palette(monkeypatch):
+    from ui.theme import build_theme_css, is_lite_ui_enabled
+
+    monkeypatch.setenv("LITE_UI", "0")
+    assert is_lite_ui_enabled() is False
+    frosted_css = build_theme_css()
+    assert "backdrop-filter: blur(" in frosted_css
+    assert "#14213D" in frosted_css
+    assert "#F4EDE0" in frosted_css
+    assert "#FF6B5B" in frosted_css
+
+    monkeypatch.setenv("LITE_UI", "1")
+    assert is_lite_ui_enabled() is True
+    lite_css = build_theme_css()
+    assert "blur(" not in lite_css
+    assert "backdrop-filter: none !important;" in lite_css
+    assert "transition: none !important;" in lite_css
+    assert "animation: none !important;" in lite_css
+    assert "background-attachment: scroll !important;" in lite_css
+    # Exact Navy / Cream / Coral palette must remain intact
+    assert "#14213D" in lite_css
+    assert "#F4EDE0" in lite_css
+    assert "#FF6B5B" in lite_css
+
+    # Verify full Streamlit app renders cleanly with LITE_UI=1 active
+    os.environ["GEMINI_API_KEY"] = ""
+    at = AppTest.from_file(APP_PATH, default_timeout=45)
+    at.run(timeout=45)
+    assert not at.exception, f"LITE_UI=1 AppTest exception: {at.exception}"
+    rendered_html = "\n".join(getattr(h, "body", "") or "" for h in at.get("html"))
+    assert "blur(" not in rendered_html
+    assert "backdrop-filter: none !important;" in rendered_html
+    assert "#14213D" in rendered_html
+    assert "#F4EDE0" in rendered_html
+    assert "#FF6B5B" in rendered_html

@@ -15,7 +15,11 @@ from typing import Callable, Dict, Optional, Tuple, Union
 import cv2
 import numpy as np
 
-from perception.vision_pipeline import VisionPerceptionPipeline, VisionTelemetry
+from perception.vision_pipeline import (
+    RollingRateCounter,
+    VisionPerceptionPipeline,
+    VisionTelemetry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,8 +216,20 @@ class VideoFileOrCamSource:
             self._synthetic_only = True
             return None
         try:
-            cap = cv2.VideoCapture(self.source)
+            if os.name == "nt" and isinstance(self.source, int):
+                cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+                if cap is None or not cap.isOpened():
+                    if cap is not None:
+                        cap.release()
+                    cap = cv2.VideoCapture(self.source)
+            else:
+                cap = cv2.VideoCapture(self.source)
             if cap is not None and cap.isOpened():
+                if isinstance(self.source, int):
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, min(self.max_width, 480))
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
+                    cap.set(cv2.CAP_PROP_FPS, 24)
                 self._cap = cap
                 return self._cap
             if cap is not None:
@@ -328,8 +344,8 @@ class CoPilotCaptureRunner:
 
             try:
                 _, bgr = src.read()
-                annotated_bgr, telemetry = self._pipeline.process_frame(
-                    bgr, draw_overlay=True, sync_vit=False
+                annotated_bgr, telemetry = self._pipeline.process_stream_frame_fast(
+                    bgr, arriving_count=1, draw_overlay=True, copy_frame=False
                 )
                 rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
                 with self._lock:
@@ -368,3 +384,146 @@ class CoPilotCaptureRunner:
         with self._lock:
             rgb_copy = self._latest_rgb.copy() if self._latest_rgb is not None else None
             return rgb_copy, self._latest_telemetry
+
+
+class LocalCameraStreamRunner:
+    """
+    Optional `LOCAL_CAPTURE=1` direct OpenCV capture worker (`cv2.CAP_DSHOW` on Windows).
+    Bypasses `streamlit-webrtc` and `aiortc` VP8 encode/decode completely when browser
+    and Streamlit server share the same machine, capturing at ~24 FPS while providing
+    a downscaled RGB preview buffer for a 5-10 Hz Streamlit UI fragment.
+    """
+
+    def __init__(
+        self,
+        pipeline: VisionPerceptionPipeline,
+        source: Union[int, str] = 0,
+        target_fps: float = 24.0,
+        preview_width: int = 384,
+        on_telemetry: Optional[Callable[[VisionTelemetry, float], None]] = None,
+    ):
+        self._pipeline = pipeline
+        self._source_spec = source
+        self.target_fps = float(max(target_fps, 1.0))
+        self.target_interval = 1.0 / self.target_fps
+        self.preview_width = int(preview_width)
+        self._on_telemetry = on_telemetry
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._cam_source: Optional[VideoFileOrCamSource] = None
+        self._privacy_mode = False
+        self._latest_preview_rgb: Optional[np.ndarray] = None
+        self._latest_telemetry: VisionTelemetry = pipeline.latest_telemetry()
+        self._display_rate = RollingRateCounter(window_seconds=2.0)
+
+    @property
+    def is_running(self) -> bool:
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+            and not self._stop_event.is_set()
+        )
+
+    def set_privacy_mode(self, enabled: bool) -> None:
+        if enabled:
+            self.stop()
+        with self._lock:
+            self._privacy_mode = bool(enabled)
+            if self._privacy_mode:
+                self._latest_preview_rgb = None
+                self._latest_telemetry = VisionTelemetry(
+                    remote_mode=self._pipeline.remote_mode,
+                    remote_online=self._pipeline.remote_online,
+                )
+
+    def start(self, source: Optional[Union[int, str]] = None) -> None:
+        if self.is_running and source is None:
+            return
+        self.stop()
+        with self._lock:
+            if self._privacy_mode:
+                return
+            chosen = self._source_spec if source is None else source
+            self._cam_source = VideoFileOrCamSource(
+                source=chosen, mirror_webcam=True, max_width=480
+            )
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="ADAPT-LocalCam-Capture", daemon=True
+            )
+            self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            with self._lock:
+                cam = self._cam_source
+                priv = self._privacy_mode
+                cb = self._on_telemetry
+
+            if priv or cam is None:
+                break
+
+            try:
+                _, bgr = cam.read()
+                annotated_bgr, tel = self._pipeline.process_stream_frame_fast(
+                    bgr, arriving_count=1, draw_overlay=True, copy_frame=False
+                )
+                h, w = annotated_bgr.shape[:2]
+                if self.preview_width > 0 and w > self.preview_width:
+                    new_h = max(64, int(round(h * (self.preview_width / float(w)))))
+                    preview_bgr = cv2.resize(
+                        annotated_bgr,
+                        (self.preview_width, new_h),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    preview_bgr = annotated_bgr
+                preview_rgb = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2RGB)
+                now = time.perf_counter()
+                with self._lock:
+                    self._latest_preview_rgb = preview_rgb
+                    self._latest_telemetry = tel
+                if cb is not None:
+                    cb(tel, now)
+            except Exception as exc:
+                logger.warning("LocalCameraStreamRunner frame error: %s", exc)
+
+            elapsed = time.perf_counter() - t0
+            sleep_for = self.target_interval - elapsed
+            if sleep_for > 0.001:
+                self._stop_event.wait(sleep_for)
+
+        with self._lock:
+            if self._cam_source is not None:
+                try:
+                    self._cam_source.close()
+                except Exception as exc:
+                    logger.debug("LocalCameraStreamRunner close warning: %s", exc)
+                self._cam_source = None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        with self._lock:
+            if self._cam_source is not None:
+                try:
+                    self._cam_source.close()
+                except Exception as exc:
+                    logger.debug("LocalCameraStreamRunner close on stop warning: %s", exc)
+                self._cam_source = None
+            self._thread = None
+
+    def consume_preview(self) -> Tuple[Optional[np.ndarray], VisionTelemetry, float]:
+        """Returns `(rgb_preview, telemetry, displayed_preview_fps)` for a 5-10 Hz UI fragment."""
+        disp_fps = self._display_rate.tick(1)
+        with self._lock:
+            rgb_copy = (
+                self._latest_preview_rgb.copy()
+                if self._latest_preview_rgb is not None
+                else None
+            )
+            return rgb_copy, self._latest_telemetry, disp_fps

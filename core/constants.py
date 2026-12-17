@@ -46,3 +46,9 @@ VIT_ENDPOINT_URL = os.getenv("VIT_ENDPOINT_URL", "").strip().rstrip("/")
 VIT_REQUEST_TIMEOUT = float(os.getenv("VIT_REQUEST_TIMEOUT", "1.8"))
 VIT_MIN_INTERVAL_SEC = float(os.getenv("VIT_MIN_INTERVAL_SEC", "0.40"))
 VIT_MAX_CONSECUTIVE_FAILURES = int(os.getenv("VIT_MAX_CONSECUTIVE_FAILURES", "3"))
+
+# Optional Local OpenCV Direct Capture Mode (bypasses streamlit-webrtc / aiortc when "1")
+LOCAL_CAPTURE = os.getenv("LOCAL_CAPTURE", "0").strip().lower() in ("1", "true", "yes")
+
+# Optional Lite UI Mode (disables backdrop-filter blurs, fixed fluted gradients & CSS animations when "1")
+LITE_UI = os.getenv("LITE_UI", "0").strip().lower() in ("1", "true", "yes")
