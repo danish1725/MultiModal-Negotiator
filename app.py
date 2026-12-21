@@ -1033,7 +1033,7 @@ def _render_copilot_body() -> None:
                         st.caption(f"• **#{ev['turn']}** — {ev['event_note']}")
 
 
-@st.fragment(run_every=0.5)
+@st.fragment(run_every=0.25)
 def render_copilot_live_fragment() -> None:
     _sync_webrtc_run_count()
     _render_copilot_body()
@@ -1736,15 +1736,8 @@ def render_app():
     # ------------------------------------------------------------------
     snap_footer = st.session_state.vision_bridge.snapshot()
     cp_rgb, cp_tel = st.session_state.copilot_runner.latest_snapshot()
-    active_fps = (
-        cp_tel.fps
-        if st.session_state.copilot_runner.is_running
-        else snap_footer.fps
-    )
-    active_conf = (
-        cp_tel.confidence
-        if st.session_state.copilot_runner.is_running
-        else snap_footer.confidence
+    active_tel = (
+        cp_tel if st.session_state.copilot_runner.is_running else snap_footer
     )
     footer_mod = (
         "text_only_fallback"
@@ -1752,10 +1745,13 @@ def render_app():
         else "multimodal"
     )
     render_feature_strip(
-        fps=active_fps,
-        confidence=active_conf,
+        fps=active_tel.fps,
+        confidence=active_tel.confidence,
         modality=footer_mod,
         profile=active_profile.get("label", "Marketplace Bargaining"),
+        capture_fps=active_tel.capture_fps,
+        pipeline_fps=active_tel.pipeline_fps,
+        vit_hz=active_tel.vit_hz,
     )
 
 

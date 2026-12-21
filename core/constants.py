@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
 NUM_EMOTIONS = 7
 EMOTION_NAMES = ["Angry", "Disgust", "Fear", "Happy", "Neutral", "Sad", "Surprise"]
 EMOTION_COLORS = ["#d4574a", "#8e44ad", "#9b59b6", "#f0c040", "#95a5a6", "#5bc0de", "#e67e22"]

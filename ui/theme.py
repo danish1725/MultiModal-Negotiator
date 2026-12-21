@@ -7,6 +7,7 @@ Keeps all CSS, reusable glassmorphic HTML components, and Plotly theme tokens
 cleanly separated from `app.py`.
 """
 
+import functools
 import html
 import os
 import re
@@ -98,8 +99,6 @@ _FROSTED_CSS = """
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap');
-
 :root {
     --adapt-navy-deep: #0E182E;
     --adapt-navy: #14213D;
@@ -153,7 +152,7 @@ header[data-testid="stHeader"] {
             transparent 78%
         ),
         linear-gradient(180deg, #0E182E 0%, #14213D 52%, #101B34 100%) !important;
-    background-attachment: fixed !important;
+    background-attachment: scroll !important;
     color: #F4EDE0 !important;
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
 }
@@ -265,6 +264,14 @@ div[data-testid="stLayoutWrapper"] > div[style*="border"] {
     border-radius: 18px !important;
     box-shadow: 0 14px 36px rgba(6, 11, 24, 0.32), inset 0 1px 0 rgba(244, 237, 224, 0.08) !important;
 }
+
+/* Remove backdrop-filter from bordered containers hosting an iframe (e.g. WebRTC video) */
+/* [data-testid="stVerticalBlockBorderWrapper"]:has(iframe),
+div[data-testid="stLayoutWrapper"] > div[style*="border"]:has(iframe) {
+    background: rgba(20, 33, 61, 0.88) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+} */
 
 /* Metric Cards */
 [data-testid="stMetric"] {
@@ -700,12 +707,9 @@ def is_lite_ui_enabled(lite_ui: Optional[bool] = None) -> bool:
     return raw.strip().lower() in ("1", "true", "yes")
 
 
-def build_theme_css(lite_ui: Optional[bool] = None) -> str:
-    """
-    Returns the full ADAPT stylesheet. When `LITE_UI=1`, strips all `backdrop-filter: blur(...)`
-    declarations and applies flat semi-opaque card overrides without altering the Navy/Cream/Coral palette.
-    """
-    if not is_lite_ui_enabled(lite_ui):
+@functools.lru_cache(maxsize=2)
+def _compile_theme_css(resolved_lite: bool) -> str:
+    if not resolved_lite:
         return _FROSTED_CSS
 
     stripped = re.sub(
@@ -715,6 +719,18 @@ def build_theme_css(lite_ui: Optional[bool] = None) -> str:
         flags=re.MULTILINE,
     )
     return stripped.replace("</style>", f"{_LITE_UI_OVERRIDES}\n</style>")
+
+
+def build_theme_css(lite_ui: Optional[bool] = None) -> str:
+    """
+    Returns the full ADAPT stylesheet, cached via `functools.lru_cache` keyed on the
+    resolved boolean `lite` flag.
+    """
+    return _compile_theme_css(bool(is_lite_ui_enabled(lite_ui)))
+
+
+build_theme_css.cache_info = _compile_theme_css.cache_info  # type: ignore[attr-defined]
+build_theme_css.cache_clear = _compile_theme_css.cache_clear  # type: ignore[attr-defined]
 
 
 def inject_theme(lite_ui: Optional[bool] = None) -> None:
@@ -837,9 +853,26 @@ def render_feature_strip(
     confidence: float,
     modality: str,
     profile: str,
+    capture_fps: Optional[float] = None,
+    pipeline_fps: Optional[float] = None,
+    vit_hz: Optional[float] = None,
 ) -> None:
     """Renders the minimalist 4-column bottom status strip with a thin Coral active indicator."""
-    fps_txt = "OFF (Text-Only)" if modality == "text_only_fallback" else f"{float(fps):.1f} FPS"
+    if modality == "text_only_fallback":
+        fps_txt = "OFF (Text-Only)"
+    elif (
+        capture_fps is not None
+        and pipeline_fps is not None
+        and vit_hz is not None
+    ):
+        fps_txt = (
+            f"{float(capture_fps):.1f} FPS video · "
+            f"{float(pipeline_fps):.1f} Hz analysis · "
+            f"{float(vit_hz):.1f} Hz emotion"
+        )
+    else:
+        fps_txt = f"{float(fps):.1f} FPS"
+
     conf_txt = "0% (Suppressed)" if modality == "text_only_fallback" else f"{float(confidence):.0%}"
     mod_txt = "Text-Only Privacy" if modality == "text_only_fallback" else "Multimodal Active"
     prof_txt = html.escape(str(profile or "Marketplace Bargaining"))

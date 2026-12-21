@@ -15,7 +15,7 @@ WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
-from core.constants import ACTION_NAMES, _NEUTRAL_VEC
+from core.constants import ACTION_NAMES, GEMINI_MODEL, _NEUTRAL_VEC
 from core.nlg import NLPEngine, classify_intent
 from core.strategy import RLNegotiationAgent, compute_session_scorecard, load_profiles
 
@@ -293,3 +293,168 @@ def test_gemini_diagnostics_and_history_context_forwarding():
     assert nlp.last_nlg_mode == "offline_fallback"
     assert "RuntimeError: Quota exceeded 429" in nlp.last_nlg_error
     assert "$200" in reply_fb
+
+
+def test_gemini_model_passed_to_generate_content_matches_constant(monkeypatch, capsys):
+    import core.constants as constants_mod
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(constants_mod, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    called_models = []
+
+    class _MockResp:
+        def __init__(self, text: str):
+            self.text = text
+
+    class _MockModels:
+        def generate_content(self, model: str, contents: str):
+            called_models.append(model)
+            if "Reply with ONLY the single intent word" in contents:
+                return _MockResp("price_offer")
+            if "Provide exactly 3 concise, numbered actionable takeaways" in contents:
+                return _MockResp("1. Hold anchor.\n2. Pace concessions.\n3. Close cleanly.")
+            return _MockResp("Thanks for your offer—I can meet you at $200 today.")
+
+    class _MockClient:
+        def __init__(self):
+            self.models = _MockModels()
+
+    mock_client = _MockClient()
+    nlp = NLPEngine(api_key="")
+    printed = capsys.readouterr().out
+    assert f"[NLPEngine] Gemini model: {constants_mod.GEMINI_MODEL}" in printed
+    assert nlp.model == constants_mod.GEMINI_MODEL
+
+    nlp.client = mock_client
+    neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+
+    intent = classify_intent("I offer $175", client=mock_client)
+    assert intent == "price_offer"
+
+    reply = nlp.generate(
+        action=0,
+        face_vec=neutral,
+        fused_vec=neutral,
+        sp=200.0,
+        ctx={"user_message": "I offer $175", "turn": 1, "listing_price": 200.0},
+    )
+    assert "$200" in reply
+    assert nlp.last_nlg_mode == "gemini"
+
+    recap = nlp.generate_coaching_recap(
+        state={"turn": 1, "listing_price": 200.0, "min_acceptable": 140.0, "seller_price": 200.0},
+    )
+    assert "1." in recap
+
+    live_line = nlp.generate_live_suggestion(
+        topic="Price Pitched",
+        affect_summary={"nudge_type": "steady_engagement", "dominant_emotion": "Neutral"},
+    )
+    assert len(live_line) > 5
+
+    assert called_models == [constants_mod.GEMINI_MODEL] * 4
+
+
+def test_changing_gemini_model_env_var_changes_active_model(monkeypatch):
+    import importlib
+    import core.constants as constants_mod
+
+    custom_model = "gemini-3.5-pro-custom"
+    monkeypatch.setenv("GEMINI_MODEL", f"  {custom_model}  ")
+    importlib.reload(constants_mod)
+    assert constants_mod.GEMINI_MODEL == custom_model
+
+    called_models = []
+
+    class _MockResp:
+        def __init__(self, text: str):
+            self.text = text
+
+    class _MockModels:
+        def generate_content(self, model: str, contents: str):
+            called_models.append(model)
+            return _MockResp("greeting" if "intent word" in contents else "Welcome! Asking $200.")
+
+    class _MockClient:
+        def __init__(self):
+            self.models = _MockModels()
+
+    try:
+        mock_client = _MockClient()
+        nlp = NLPEngine(api_key="")
+        nlp.client = mock_client
+        assert nlp.model == custom_model
+
+        assert classify_intent("Hello!", client=mock_client) == "greeting"
+        neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+        nlp.generate(
+            action=0,
+            face_vec=neutral,
+            fused_vec=neutral,
+            sp=200.0,
+            ctx={"user_message": "Hello!", "intent": "greeting", "turn": 1, "listing_price": 200.0},
+        )
+        assert called_models == [custom_model, custom_model]
+    finally:
+        monkeypatch.setenv("GEMINI_MODEL", GEMINI_MODEL)
+        importlib.reload(constants_mod)
+
+
+def test_404_not_found_falls_back_offline_and_does_not_retry(caplog):
+    import logging
+
+    class _MockNotFoundError(Exception):
+        def __init__(self, message: str):
+            super().__init__(message)
+            self.code = 404
+            self.status = "NOT_FOUND"
+
+    call_count = 0
+
+    class _MockModels404:
+        def generate_content(self, model: str, contents: str):
+            nonlocal call_count
+            call_count += 1
+            raise _MockNotFoundError(
+                f"404 NOT_FOUND: models/{model} is no longer available to new users."
+            )
+
+    class _MockClient404:
+        def __init__(self):
+            self.models = _MockModels404()
+
+    nlp = NLPEngine(api_key="", model="gemini-retired-flash")
+    nlp.client = _MockClient404()
+    agent = RLNegotiationAgent(
+        rl_model=None,
+        profile_id="ecommerce_marketplace",
+        nlp_engine=nlp,
+    )
+    neutral = np.array(_NEUTRAL_VEC, dtype="float32")
+
+    with caplog.at_level(logging.WARNING):
+        res1 = agent.process_message("Hi, can you do $160?", neutral, neutral)
+        res2 = agent.process_message("What about $170?", neutral, neutral)
+        recap = nlp.generate_coaching_recap(state=agent.state, profile=agent.profile)
+        suggestion = nlp.generate_live_suggestion(
+            topic="Pricing",
+            affect_summary={"nudge_type": "steady_engagement"},
+            profile=agent.profile,
+        )
+
+    # Must hit generate_content once on initial 404 and never retry the bad model again
+    assert call_count == 1
+    assert nlp.last_nlg_mode == "offline_fallback"
+    assert res1["nlg_mode"] == "offline_fallback"
+    assert res1["last_nlg_mode"] == "offline_fallback"
+    assert res1["nlg_model"] == "gemini-retired-flash"
+    assert res2["nlg_mode"] == "offline_fallback"
+    assert len(res1["response"]) > 10
+    assert len(res2["response"]) > 10
+    assert "1." in recap and "2." in recap and "3." in recap
+    assert len(suggestion) > 10
+    assert any(
+        "GEMINI_MODEL" in rec.message and ".env" in rec.message
+        for rec in caplog.records
+    )

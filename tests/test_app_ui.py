@@ -164,3 +164,60 @@ def test_lite_ui_flag_disables_backdrop_blur_and_preserves_palette(monkeypatch):
     assert "#14213D" in rendered_html
     assert "#F4EDE0" in rendered_html
     assert "#FF6B5B" in rendered_html
+
+
+def test_feature_strip_three_rate_text_and_theme_css_optimizations(monkeypatch):
+    import ui.theme as theme_mod
+
+    # 1) Verify CSS optimizations: :has(iframe) flat rule, scroll attachment, single <link> font load, lru_cache
+    monkeypatch.setenv("LITE_UI", "0")
+    theme_mod.build_theme_css.cache_clear()
+    css_first = theme_mod.build_theme_css()
+    css_second = theme_mod.build_theme_css()
+    assert css_first is css_second
+    assert theme_mod.build_theme_css.cache_info().hits >= 1
+
+    assert '[data-testid="stVerticalBlockBorderWrapper"]:has(iframe)' in css_first
+    assert "background: rgba(20, 33, 61, 0.88) !important;" in css_first
+    assert "backdrop-filter: blur(16px)" in css_first
+    assert "background-attachment: scroll !important;" in css_first
+    assert "background-attachment: fixed" not in css_first
+    assert "@import" not in css_first
+    assert '<link href="https://fonts.googleapis.com/css2?family=Inter:' in css_first
+    assert "Plus+Jakarta+Sans" in css_first
+
+    # 2) Verify render_feature_strip multi-rate text, legacy fallback, and privacy mode
+    rendered_blocks = []
+    monkeypatch.setattr(theme_mod.st, "html", lambda markup: rendered_blocks.append(markup))
+
+    theme_mod.render_feature_strip(
+        fps=18.4,
+        confidence=0.82,
+        modality="multimodal",
+        profile="Marketplace Bargaining",
+        capture_fps=18.4,
+        pipeline_fps=12.6,
+        vit_hz=2.1,
+    )
+    assert "18.4 FPS video · 12.6 Hz analysis · 2.1 Hz emotion" in rendered_blocks[-1]
+
+    # Backward-compatible call without optional rate kwargs
+    theme_mod.render_feature_strip(
+        fps=18.4,
+        confidence=0.82,
+        modality="multimodal",
+        profile="Marketplace Bargaining",
+    )
+    assert ">18.4 FPS<" in rendered_blocks[-1]
+
+    # Privacy / text-only fallback still shows OFF
+    theme_mod.render_feature_strip(
+        fps=18.4,
+        confidence=0.0,
+        modality="text_only_fallback",
+        profile="Marketplace Bargaining",
+        capture_fps=18.4,
+        pipeline_fps=12.6,
+        vit_hz=2.1,
+    )
+    assert "OFF (Text-Only)" in rendered_blocks[-1]

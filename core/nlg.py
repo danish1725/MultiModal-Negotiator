@@ -2,7 +2,7 @@
 core/nlg.py
 -----------
 Intent classification, price extraction, and profile-aware NLG powered by
-the google-genai SDK (Gemini 2.5 Flash) with deterministic offline fallbacks.
+the google-genai SDK (configurable via GEMINI_MODEL) with deterministic offline fallbacks.
 """
 
 import logging
@@ -13,14 +13,75 @@ from typing import Optional
 import numpy as np
 from dotenv import load_dotenv
 
-from core.constants import ACTION_NAMES, EMOTION_NAMES
+from core.constants import ACTION_NAMES, EMOTION_NAMES, GEMINI_MODEL
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_GEMINI_MODEL = GEMINI_MODEL
 VALID_INTENTS = ("greeting", "question", "price_offer", "accept", "reject", "general")
 _PLACEHOLDER_KEYS = {"", "your_gemini_api_key_here", "your_api_key_here"}
+_CLIENT_DISABLED_MODELS: dict[int, dict[str, str]] = {}
+
+
+def _resolve_gemini_model(model: Optional[str] = None) -> str:
+    """Returns explicit `model` if given, else live `GEMINI_MODEL` env var / constant."""
+    if model is not None and str(model).strip():
+        return str(model).strip()
+    env_model = os.getenv("GEMINI_MODEL")
+    if env_model is not None and env_model.strip():
+        return env_model.strip()
+    return GEMINI_MODEL or "gemini-3.5-flash-lite"
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    """Detects HTTP 404 / NOT_FOUND model errors from `google.genai.errors` or mocks."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 404:
+        return True
+    status = str(getattr(exc, "status", "") or "").upper()
+    if status == "NOT_FOUND":
+        return True
+    msg = str(exc).lower()
+    return (
+        "404" in msg
+        or "not_found" in msg
+        or "not found" in msg
+        or "no longer available" in msg
+    )
+
+
+def _get_disabled_model_reason(client, model_name: str) -> Optional[str]:
+    if client is None:
+        return None
+    store = getattr(client, "_adapt_disabled_models", None)
+    if isinstance(store, dict):
+        return store.get(model_name)
+    return _CLIENT_DISABLED_MODELS.get(id(client), {}).get(model_name)
+
+
+def _disable_model_on_404(client, model_name: str, exc: Exception) -> str:
+    err_msg = f"{type(exc).__name__}: {exc}"
+    reason = (
+        f"Model '{model_name}' returned 404 / NOT_FOUND ({err_msg}). "
+        "Please change GEMINI_MODEL in .env to an available Gemini model "
+        "(e.g. GEMINI_MODEL=gemini-3.5-flash-lite)."
+    )
+    logger.warning(
+        "[NLPEngine] %s Falling back to offline templates without retrying '%s'.",
+        reason,
+        model_name,
+    )
+    if client is not None:
+        try:
+            store = getattr(client, "_adapt_disabled_models", None)
+            if not isinstance(store, dict):
+                store = {}
+                setattr(client, "_adapt_disabled_models", store)
+            store[model_name] = reason
+        except (AttributeError, TypeError):
+            _CLIENT_DISABLED_MODELS.setdefault(id(client), {})[model_name] = reason
+    return reason
 
 
 def _resolve_genai_client(api_key: Optional[str] = None, log_warnings: bool = True):
@@ -110,15 +171,16 @@ def _heuristic_classify_intent(text: str) -> str:
 def classify_intent(
     text: str,
     client=_UNSET,
-    model: str = DEFAULT_GEMINI_MODEL,
+    model: Optional[str] = None,
 ) -> str:
     if not text or not text.strip():
         return "general"
 
+    active_model = _resolve_gemini_model(model)
     active_client = (
         _resolve_genai_client(log_warnings=False)[0] if client is _UNSET else client
     )
-    if active_client is None:
+    if active_client is None or _get_disabled_model_reason(active_client, active_model):
         return _heuristic_classify_intent(text)
 
     try:
@@ -129,11 +191,14 @@ def classify_intent(
             "without naming a price, and 'price_offer' whenever proposing a numeric dollar figure. "
             f'Message: "{text}". Reply with ONLY the single intent word.'
         )
-        resp = active_client.models.generate_content(model=model, contents=prompt)
+        resp = active_client.models.generate_content(model=active_model, contents=prompt)
         raw_text = getattr(resp, "text", None) or ""
         intent = raw_text.strip().lower()
         return intent if intent in VALID_INTENTS else _heuristic_classify_intent(text)
     except Exception as exc:
+        if _is_not_found_error(exc):
+            _disable_model_on_404(active_client, active_model, exc)
+            return _heuristic_classify_intent(text)
         logger.warning(
             "[NLPEngine] Gemini classify_intent error (%s: %s) — falling back to heuristic intent.",
             type(exc).__name__,
@@ -165,8 +230,10 @@ def extract_price(text: str) -> Optional[float]:
 
 
 class NLPEngine:
-    def __init__(self, api_key: Optional[str] = None, model: str = DEFAULT_GEMINI_MODEL):
-        self.model = model
+    def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
+        self.model = _resolve_gemini_model(model)
+        logger.info("[NLPEngine] Gemini model: %s", self.model)
+        print(f"[NLPEngine] Gemini model: {self.model}", flush=True)
         self.client, self._init_error = _resolve_genai_client(
             api_key=api_key, log_warnings=True
         )
@@ -284,7 +351,8 @@ class NLPEngine:
                 f'"{user_message}", adapting your tone to their affect and any de-escalation guidance.'
             )
 
-        if self.client is not None:
+        disabled_reason = _get_disabled_model_reason(self.client, self.model)
+        if self.client is not None and not disabled_reason:
             try:
                 prompt = (
                     f"{role_framing}\n"
@@ -319,16 +387,23 @@ class NLPEngine:
                     self._last_nlg_error,
                 )
             except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
                 self._last_nlg_mode = "offline_fallback"
-                self._last_nlg_error = err_msg
-                logger.warning(
-                    "[NLPEngine] Gemini generate_content failed (%s) — falling back to offline template.",
-                    err_msg,
-                )
+                if _is_not_found_error(exc):
+                    self._last_nlg_error = _disable_model_on_404(
+                        self.client, self.model, exc
+                    )
+                else:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    self._last_nlg_error = err_msg
+                    logger.warning(
+                        "[NLPEngine] Gemini generate_content failed (%s) — falling back to offline template.",
+                        err_msg,
+                    )
         else:
             self._last_nlg_mode = "offline_fallback"
-            if not self._last_nlg_error:
+            if disabled_reason:
+                self._last_nlg_error = disabled_reason
+            elif not self._last_nlg_error:
                 self._last_nlg_error = self._init_error or "GEMINI_API_KEY is missing"
 
         return self._fallback_template(
@@ -488,7 +563,8 @@ class NLPEngine:
         spikes = [ev for ev in events if ev.get("frustration_spike")]
         bluffs = sum(1 for b in (state.get("bluff_history") or []) if float(b) > 0.45)
 
-        if self.client is not None and turns > 0:
+        disabled_reason = _get_disabled_model_reason(self.client, self.model)
+        if self.client is not None and not disabled_reason and turns > 0:
             try:
                 event_summary = "; ".join(
                     f"Turn {ev.get('turn')}: {ev.get('event_note')}"
@@ -515,13 +591,21 @@ class NLPEngine:
                     self._last_nlg_error = ""
                     return res_text.strip()
             except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
                 self._last_nlg_mode = "offline_fallback"
-                self._last_nlg_error = err_msg
-                logger.warning(
-                    "[NLPEngine] Gemini coaching recap failed (%s) — using offline fallback.",
-                    err_msg,
-                )
+                if _is_not_found_error(exc):
+                    self._last_nlg_error = _disable_model_on_404(
+                        self.client, self.model, exc
+                    )
+                else:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    self._last_nlg_error = err_msg
+                    logger.warning(
+                        "[NLPEngine] Gemini coaching recap failed (%s) — using offline fallback.",
+                        err_msg,
+                    )
+        elif disabled_reason:
+            self._last_nlg_mode = "offline_fallback"
+            self._last_nlg_error = disabled_reason
 
         return self._fallback_coaching_recap(
             turns=turns,
@@ -601,7 +685,7 @@ class NLPEngine:
     ) -> str:
         """
         Generates a real-time 'What to Say Next' spoken line for Live Call Co-Pilot Mode
-        using Gemini 2.5 Flash, with a fast rule-based fallback when offline.
+        using the configured Gemini model (`GEMINI_MODEL`), with a fast rule-based fallback when offline.
         """
         prof = profile or {}
         clean_topic = (topic or affect_summary.get("topic") or "General").strip()
@@ -612,7 +696,8 @@ class NLPEngine:
         note = str(affect_summary.get("note", "")).strip()
         advice = str(affect_summary.get("nudge_advice", "")).strip()
 
-        if self.client is not None:
+        disabled_reason = _get_disabled_model_reason(self.client, self.model)
+        if self.client is not None and not disabled_reason:
             try:
                 note_clause = f' User context note: "{note}".' if note else ""
                 prompt = (
@@ -635,13 +720,21 @@ class NLPEngine:
                     self._last_nlg_error = ""
                     return res_text.strip().replace('"', "")
             except Exception as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
                 self._last_nlg_mode = "offline_fallback"
-                self._last_nlg_error = err_msg
-                logger.warning(
-                    "[NLPEngine] Gemini live suggestion failed (%s) — using offline fallback.",
-                    err_msg,
-                )
+                if _is_not_found_error(exc):
+                    self._last_nlg_error = _disable_model_on_404(
+                        self.client, self.model, exc
+                    )
+                else:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    self._last_nlg_error = err_msg
+                    logger.warning(
+                        "[NLPEngine] Gemini live suggestion failed (%s) — using offline fallback.",
+                        err_msg,
+                    )
+        elif disabled_reason:
+            self._last_nlg_mode = "offline_fallback"
+            self._last_nlg_error = disabled_reason
 
         return self._fallback_live_suggestion(
             topic=clean_topic,

@@ -262,6 +262,9 @@ def test_remote_vit_success_updates_smoother_and_skips_local_model(monkeypatch):
     calls = {"health": 0, "predict": 0, "uploaded_bytes": b"", "mime": ""}
 
     class _MockSession:
+        def __init__(self):
+            self.headers = {}
+
         def get(self, url, timeout=None):
             assert url == "https://colab-vit.example.com/health"
             assert timeout == 2.0
@@ -354,6 +357,9 @@ def test_remote_vit_timeout_and_502_degrade_gracefully_and_clamp_confidence(monk
     )
 
     class _SequenceSession:
+        def __init__(self):
+            self.headers = {}
+
         def get(self, url, timeout=None):
             return _MockHTTPResponse(200, {"status": "ok"})
 

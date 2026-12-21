@@ -162,13 +162,13 @@ class ScreenCaptureSource:
             bbox = self.resolve_bbox(monitors[mon_idx], preset, custom)
             shot = sct.grab(bbox)
             bgra = np.asarray(shot, dtype=np.uint8)
-            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
-            h, w = bgr.shape[:2]
+            h, w = bgra.shape[:2]
             if max_w > 0 and w > max_w:
                 scale = max_w / float(w)
                 new_h = max(64, int(round(h * scale)))
-                bgr = cv2.resize(bgr, (max_w, new_h), interpolation=cv2.INTER_AREA)
+                bgra = cv2.resize(bgra, (max_w, new_h), interpolation=cv2.INTER_AREA)
+            bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
             return True, bgr
         except Exception as exc:
             logger.warning("ScreenCaptureSource fallback to synthetic frame: %s", exc)
@@ -195,7 +195,7 @@ class VideoFileOrCamSource:
         self,
         source: Union[int, str, None] = 0,
         mirror_webcam: bool = True,
-        max_width: int = 640,
+        max_width: int = 480,
     ):
         self._lock = threading.Lock()
         self.source = source
@@ -282,12 +282,13 @@ class CoPilotCaptureRunner:
     """
     Background worker piping frames from `ScreenCaptureSource` or `VideoFileOrCamSource`
     through `VisionPerceptionPipeline` and invoking an optional telemetry listener.
+    The annotated frame is stored as BGR and converted to RGB lazily in latest_snapshot().
     """
 
     def __init__(
         self,
         pipeline: VisionPerceptionPipeline,
-        target_fps: float = 10.0,
+        target_fps: float = 20.0,
     ):
         self._pipeline = pipeline
         self.target_interval = 1.0 / max(float(target_fps), 1.0)
@@ -296,9 +297,10 @@ class CoPilotCaptureRunner:
         self._on_telemetry: Optional[Callable[[VisionTelemetry], None]] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._latest_rgb: Optional[np.ndarray] = None
+        self._latest_bgr: Optional[np.ndarray] = None
         self._latest_telemetry: VisionTelemetry = VisionTelemetry()
         self._privacy_mode = False
+        self._loop_rate = RollingRateCounter(window_seconds=2.0)
 
     @property
     def is_running(self) -> bool:
@@ -310,7 +312,7 @@ class CoPilotCaptureRunner:
         with self._lock:
             self._privacy_mode = bool(enabled)
             if self._privacy_mode:
-                self._latest_rgb = None
+                self._latest_bgr = None
                 self._latest_telemetry = VisionTelemetry()
 
     def start(
@@ -326,12 +328,17 @@ class CoPilotCaptureRunner:
             self._source = source
             self._on_telemetry = on_telemetry
             self._stop_event.clear()
+            self._loop_rate.reset()
             self._thread = threading.Thread(
                 target=self._loop, name="ADAPT-CoPilot-Capture", daemon=True
             )
             self._thread.start()
 
     def _loop(self) -> None:
+        last_log = time.perf_counter()
+        read_acc = proc_acc = 0.0
+        n_acc = 0
+
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
             with self._lock:
@@ -344,21 +351,39 @@ class CoPilotCaptureRunner:
 
             try:
                 _, bgr = src.read()
+                t_read = time.perf_counter()
                 annotated_bgr, telemetry = self._pipeline.process_stream_frame_fast(
                     bgr, arriving_count=1, draw_overlay=True, copy_frame=False
                 )
-                rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+                t_proc = time.perf_counter()
                 with self._lock:
-                    self._latest_rgb = rgb
+                    self._latest_bgr = annotated_bgr
                     self._latest_telemetry = telemetry
                 if cb is not None:
                     cb(telemetry)
+
+                read_acc += (t_read - t0) * 1000.0
+                proc_acc += (t_proc - t_read) * 1000.0
+                n_acc += 1
+                self._loop_rate.tick(1, now=t_proc)
             except Exception as exc:
                 logger.warning("CoPilotCaptureRunner frame iteration error: %s", exc)
 
-            elapsed = time.perf_counter() - t0
-            sleep_for = max(0.02, self.target_interval - elapsed)
-            self._stop_event.wait(sleep_for)
+            now = time.perf_counter()
+            if (now - last_log) >= 2.0 and n_acc > 0:
+                print(
+                    f"[ADAPT-ScreenCap 2.0s] loop={self._loop_rate.rate(now):.1f} FPS | "
+                    f"read(grab+resize)={read_acc / n_acc:.1f}ms | "
+                    f"process={proc_acc / n_acc:.1f}ms",
+                    flush=True,
+                )
+                last_log = now
+                read_acc = proc_acc = 0.0
+                n_acc = 0
+
+            sleep_for = self.target_interval - (time.perf_counter() - t0)
+            if sleep_for > 0.001:
+                self._stop_event.wait(sleep_for)
 
         with self._lock:
             if self._source is not None:
@@ -382,9 +407,10 @@ class CoPilotCaptureRunner:
 
     def latest_snapshot(self) -> Tuple[Optional[np.ndarray], VisionTelemetry]:
         with self._lock:
-            rgb_copy = self._latest_rgb.copy() if self._latest_rgb is not None else None
-            return rgb_copy, self._latest_telemetry
-
+            bgr = self._latest_bgr
+            tel = self._latest_telemetry
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+        return rgb, tel
 
 class LocalCameraStreamRunner:
     """
